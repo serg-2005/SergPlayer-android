@@ -47,6 +47,7 @@ object TvChannelManager {
     private const val MAX_PROGRAMS_PER_CHANNEL = 20
 
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncLock = Any()
     @Volatile
     private var lastLoadedRows: List<UiHomeRow> = emptyList()
 
@@ -148,7 +149,7 @@ object TvChannelManager {
     }
 
     @SuppressLint("RestrictedApi")
-    private fun syncRowsBlocking(ctx: Context, rows: List<UiHomeRow>): Int {
+    private fun syncRowsBlocking(ctx: Context, rows: List<UiHomeRow>): Int = synchronized(syncLock) {
         val enabledIds = getEnabledRowIds(ctx)
         val existingByProvider = queryExistingChannels(ctx)
 
@@ -223,17 +224,17 @@ object TvChannelManager {
                 newId
             }
 
-            // Refresh preview programs in this channel
-            try {
-                ctx.contentResolver.delete(
-                    TvContractCompat.PreviewPrograms.CONTENT_URI,
-                    "${TvContractCompat.PreviewPrograms.COLUMN_CHANNEL_ID}=?",
-                    arrayOf(channelId.toString()),
-                )
-            } catch (_: Throwable) {
-            }
+            // Clear all existing preview programs in this channel.
+            // Note: Android TV's TvProvider forbids WHERE selection on PreviewPrograms.CONTENT_URI
+            // for third-party apps (throws SecurityException), so we MUST use the channel-scoped URI
+            // and fall back to per-program URI deletion.
+            clearChannelPrograms(ctx, channelId)
 
-            val items = row.items.take(MAX_PROGRAMS_PER_CHANNEL)
+            val seenKeys = HashSet<String>()
+            val items = row.items.filter { item ->
+                val key = item.id.ifBlank { item.cardUrl.ifBlank { item.url } }.ifBlank { item.cleanTitle }
+                seenKeys.add(key)
+            }.take(MAX_PROGRAMS_PER_CHANNEL)
             items.forEachIndexed { idx, item ->
                 try {
                     val prog = buildPreviewProgram(ctx, channelId, row, item, weight = items.size - idx)
@@ -247,7 +248,43 @@ object TvChannelManager {
             }
             publishedCount++
         }
-        return publishedCount
+        publishedCount
+    }
+
+    @SuppressLint("RestrictedApi")
+    private fun clearChannelPrograms(ctx: Context, channelId: Long) {
+        val channelProgsUri = TvContractCompat.buildPreviewProgramsUriForChannel(channelId)
+        try {
+            ctx.contentResolver.delete(channelProgsUri, null, null)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Bulk delete channel $channelId programs failed: ${e.message}")
+        }
+        // Fallback/verification: delete any remaining program rows individually by _ID
+        val remainingIds = mutableListOf<Long>()
+        try {
+            ctx.contentResolver.query(
+                channelProgsUri,
+                arrayOf(TvContractCompat.PreviewPrograms._ID),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                val idIdx = c.getColumnIndex(TvContractCompat.PreviewPrograms._ID)
+                while (c.moveToNext()) {
+                    val pid = if (idIdx >= 0) c.getLong(idIdx) else -1L
+                    if (pid > 0L) remainingIds.add(pid)
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Query remaining programs for channel $channelId failed: ${e.message}")
+        }
+        for (pid in remainingIds) {
+            try {
+                ctx.contentResolver.delete(TvContractCompat.buildPreviewProgramUri(pid), null, null)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Delete program $pid failed: ${e.message}")
+            }
+        }
     }
 
     @SuppressLint("RestrictedApi")

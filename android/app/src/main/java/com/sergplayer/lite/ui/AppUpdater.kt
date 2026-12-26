@@ -7,6 +7,7 @@ import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -44,11 +45,18 @@ import java.util.concurrent.TimeUnit
  *    handles Android 8+ `REQUEST_INSTALL_PACKAGES` permission, and launches Android package installer.
  */
 object AppUpdater {
+    private const val TAG = "AppUpdater"
     private const val GITHUB_RELEASES_API = "https://api.github.com/repos/serg-2005/SergPlayer-android/releases/latest"
     private const val PREFS_NAME = "serg_updater_prefs"
     private const val KEY_SKIPPED_VER = "skipped_version"
+    private const val RESUME_CHECK_INTERVAL_MS = 10L * 60L * 1000L
 
-    private var startupCheckedInProcess = false
+    @Volatile
+    private var lastAutoCheckMs = 0L
+    @Volatile
+    private var checkInFlight = false
+    @Volatile
+    private var updateDialogShowing = false
     private var pendingInstallApk: File? = null
 
     data class UpdateInfo(
@@ -84,9 +92,22 @@ object AppUpdater {
     }
 
     fun checkOnStartup(activity: Activity, scope: CoroutineScope) {
-        if (startupCheckedInProcess) return
-        startupCheckedInProcess = true
+        if (checkInFlight || updateDialogShowing) return
+        lastAutoCheckMs = System.currentTimeMillis()
         checkAndPrompt(activity, scope, manual = false)
+    }
+
+    fun checkOnResumeIfStale(activity: Activity, scope: CoroutineScope) {
+        if (checkInFlight || updateDialogShowing) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoCheckMs < RESUME_CHECK_INTERVAL_MS) return
+        lastAutoCheckMs = now
+        checkAndPrompt(activity, scope, manual = false)
+    }
+
+    fun resetSession() {
+        lastAutoCheckMs = 0L
+        updateDialogShowing = false
     }
 
     fun checkManually(activity: Activity, scope: CoroutineScope) {
@@ -109,11 +130,18 @@ object AppUpdater {
     private fun checkAndPrompt(activity: Activity, scope: CoroutineScope, manual: Boolean) {
         val curVer = currentNumericVersion(activity)
         val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        checkInFlight = true
+        Log.i(TAG, "Checking updates (manual=$manual, current=$curVer)")
         scope.launch {
-            val result = withContext(Dispatchers.IO) { fetchLatestRelease(curVer) }
+            val result = try {
+                withContext(Dispatchers.IO) { fetchLatestRelease(curVer) }
+            } finally {
+                checkInFlight = false
+            }
             if (activity.isFinishing || (Build.VERSION.SDK_INT >= 17 && activity.isDestroyed)) return@launch
 
             result.onFailure { err ->
+                Log.w(TAG, "Update check failed: ${err.message}")
                 if (manual) {
                     Toast.makeText(
                         activity,
@@ -124,12 +152,14 @@ object AppUpdater {
             }
             result.onSuccess { info ->
                 if (info == null) {
+                    Log.i(TAG, "No release info returned")
                     if (manual) {
                         Toast.makeText(activity, activity.getString(R.string.update_uptodate, curVer), Toast.LENGTH_SHORT).show()
                     }
                     return@onSuccess
                 }
                 val skipped = prefs.getString(KEY_SKIPPED_VER, "").orEmpty()
+                Log.i(TAG, "Latest=${info.version}, current=$curVer, hasUpdate=${info.hasUpdate}, skipped=$skipped")
                 if (!info.hasUpdate) {
                     if (manual) {
                         Toast.makeText(activity, activity.getString(R.string.update_uptodate, curVer), Toast.LENGTH_SHORT).show()
@@ -219,7 +249,8 @@ object AppUpdater {
         val dp = { v: Int -> FocusTrapDialog.dp(activity, v) }
         val sizeText = if (info.apkSizeBytes > 0L) formatSize(info.apkSizeBytes) else info.apkName
 
-        FocusTrapDialog.showCustom(
+        updateDialogShowing = true
+        val dialog = FocusTrapDialog.showCustom(
             activity,
             activity.getString(R.string.update_available_title, info.version),
             widthDp = 540,
@@ -287,6 +318,7 @@ object AppUpdater {
             body.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             btnInstall
         }
+        dialog.setOnDismissListener { updateDialogShowing = false }
     }
 
     private fun downloadAndInstall(activity: Activity, scope: CoroutineScope, info: UpdateInfo) {

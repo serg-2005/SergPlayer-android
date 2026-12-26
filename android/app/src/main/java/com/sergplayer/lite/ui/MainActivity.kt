@@ -257,6 +257,7 @@ class MainActivity : Activity() {
         clockHandler.postDelayed(clockTick, 15_000L)
         scope.launch { refreshWatchProgress() }
         AppUpdater.resumePendingInstallIfAllowed(this)
+        AppUpdater.checkOnResumeIfStale(this, scope)
     }
 
     override fun onPause() {
@@ -2945,6 +2946,8 @@ class MainActivity : Activity() {
             getString(R.string.common_cancel),
             onPositive = {
                 persistLastCatalogState()
+                AppUpdater.resetSession()
+                runCatching { stopService(Intent(this, com.sergplayer.lite.SeedpipeService::class.java)) }
                 finishAffinity()
             },
             onNegative = { exitDialogShown = false },
@@ -3120,6 +3123,9 @@ class MainActivity : Activity() {
         }
         activeSpeechRecognizer = null
         clockHandler.removeCallbacksAndMessages(null)
+        if (isFinishing) {
+            AppUpdater.resetSession()
+        }
         ThemeEngine.releaseClassicBackdrop()
         scope.cancel()
         super.onDestroy()
