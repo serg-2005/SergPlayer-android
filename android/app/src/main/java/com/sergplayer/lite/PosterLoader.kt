@@ -84,21 +84,26 @@ object PosterLoader {
 
     private fun decodeSampled(bytes: ByteArray, reqW: Int, reqH: Int, preserveAlpha: Boolean): Bitmap? {
         return try {
+            val isLowRam = try { SergApp.instance.isLowRam } catch (_: Throwable) { false }
+            val isSmallIcon = reqW <= 120 && reqH <= 120
+            val targetW = if (isSmallIcon) reqW.coerceAtLeast(120) else reqW.coerceAtLeast(if (isLowRam) 240 else 360)
+            val targetH = if (isSmallIcon) reqH.coerceAtLeast(120) else reqH.coerceAtLeast(if (isLowRam) 360 else 520)
+
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             var inSample = 1
             val h = bounds.outHeight
             val w = bounds.outWidth
-            if (h > reqH || w > reqW) {
+            if (h > targetH || w > targetW) {
                 val halfH = h / 2
                 val halfW = w / 2
-                while ((halfH / inSample) >= reqH && (halfW / inSample) >= reqW) {
+                while ((halfH / inSample) >= targetH && (halfW / inSample) >= targetW) {
                     inSample *= 2
                 }
             }
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = inSample.coerceAtLeast(1)
-                inPreferredConfig = if (preserveAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+                inPreferredConfig = if (preserveAlpha || !isLowRam) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
             }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (_: OutOfMemoryError) {

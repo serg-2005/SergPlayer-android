@@ -4,7 +4,7 @@
     <item>
         <bitmap
             android:src="@mipmap/ic_banner"
-            android:gravity="fill"
+            android:gravity="center"
             android:filter="true" />
     </item>
 </layer-list>

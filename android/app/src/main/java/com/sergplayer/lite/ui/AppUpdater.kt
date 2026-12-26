@@ -47,8 +47,6 @@ object AppUpdater {
     private const val GITHUB_RELEASES_API = "https://api.github.com/repos/serg-2005/SergPlayer-android/releases/latest"
     private const val PREFS_NAME = "serg_updater_prefs"
     private const val KEY_SKIPPED_VER = "skipped_version"
-    private const val KEY_LAST_CHECK_MS = "last_check_ms"
-    private const val STARTUP_THROTTLE_MS = 30 * 60 * 1000L
 
     private var startupCheckedInProcess = false
     private var pendingInstallApk: File? = null
@@ -88,11 +86,6 @@ object AppUpdater {
     fun checkOnStartup(activity: Activity, scope: CoroutineScope) {
         if (startupCheckedInProcess) return
         startupCheckedInProcess = true
-        val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val lastCheck = prefs.getLong(KEY_LAST_CHECK_MS, 0L)
-        if (System.currentTimeMillis() - lastCheck < STARTUP_THROTTLE_MS) {
-            return
-        }
         checkAndPrompt(activity, scope, manual = false)
     }
 
@@ -130,7 +123,6 @@ object AppUpdater {
                 }
             }
             result.onSuccess { info ->
-                prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
                 if (info == null) {
                     if (manual) {
                         Toast.makeText(activity, activity.getString(R.string.update_uptodate, curVer), Toast.LENGTH_SHORT).show()

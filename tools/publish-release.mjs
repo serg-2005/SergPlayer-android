@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 /**
- * Syncs clean source to `serg-2005/SergPlayer-android` (without builtin plugins),
- * builds the `--full` Android Release APKs locally, and publishes all 5 ABI APKs
- * (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`, `universal`) + `release-checksums.json`
- * to GitHub Releases.
+ * Interactive & CLI release publisher for `serg-2005/SergPlayer-android`.
  *
- * Usage:
- *   node tools/publish-release.mjs [--bump] [--skip-build] [--skip-sync] [--notes "..."]
+ * When launched without CLI arguments (e.g. via `!Github_release-full.bat`),
+ * displays an interactive menu to choose version bump, build mode (full Rust+APK,
+ * Android APK only, or reuse existing `dist/` APKs), clean source sync, and release notes.
+ *
+ * CLI flags (optional, skips menu):
+ *   node tools/publish-release.mjs [--bump] [--skip-build] [--android-only] [--skip-sync] [--notes "..."]
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -24,23 +27,31 @@ const CARGO_FILE = path.join(ROOT, 'rust-core', 'Cargo.toml');
 
 function parseArgs(argv) {
   const opts = {
+    interactive: argv.length === 0,
     bump: false,
-    skipBuild: false,
+    customVersion: '',
+    buildMode: 'full', // 'full' | 'android' | 'skip'
     skipSync: false,
     notes: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--bump') opts.bump = true;
-    else if (a === '--skip-build') opts.skipBuild = true;
+    else if (a === '--skip-build') opts.buildMode = 'skip';
+    else if (a === '--android-only') opts.buildMode = 'android';
     else if (a === '--skip-sync') opts.skipSync = true;
     else if (a === '--notes' && argv[i + 1]) opts.notes = argv[++i];
   }
   return opts;
 }
 
-function runChecked(cmd, args, cwd = ROOT) {
-  const res = spawnSync(cmd, args, { cwd, shell: true, stdio: 'inherit' });
+function runChecked(cmd, args, cwd = ROOT, extraEnv = {}) {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    shell: true,
+    stdio: 'inherit',
+    env: { ...process.env, ...extraEnv },
+  });
   if (res.error) throw res.error;
   if ((res.status ?? 1) !== 0) {
     throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(' ')}`);
@@ -56,26 +67,145 @@ function readCurrentVersion() {
   return m[1];
 }
 
-function bumpPatchVersion() {
-  const cur = readCurrentVersion();
+function nextPatchVersion(cur) {
   const parts = cur.split('.').map(Number);
   if (parts.length !== 3 || parts.some(Number.isNaN)) {
     throw new Error(`Unexpected version format: ${cur}`);
   }
-  const nextVer = `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
-  const nextCode = parts[0] * 10000 + parts[1] * 100 + (parts[2] + 1);
+  return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+}
+
+function applyVersion(newVer) {
+  if (!/^\d+\.\d+\.\d+$/.test(newVer)) {
+    throw new Error(`Некорректный формат версии: ${newVer} (нужно X.Y.Z)`);
+  }
+  const cur = readCurrentVersion();
+  const parts = newVer.split('.').map(Number);
+  const nextCode = parts[0] * 10000 + parts[1] * 100 + parts[2];
 
   let gradleRaw = fs.readFileSync(GRADLE_FILE, 'utf8');
   gradleRaw = gradleRaw.replace(/(versionCode\s*=\s*)\d+/, `$1${nextCode}`);
-  gradleRaw = gradleRaw.replace(/(versionName\s*=\s*")[^"]+(")/, `$1${nextVer}-lite$2`);
+  gradleRaw = gradleRaw.replace(/(versionName\s*=\s*")[^"]+(")/, `$1${newVer}-lite$2`);
   fs.writeFileSync(GRADLE_FILE, gradleRaw, 'utf8');
 
   let cargoRaw = fs.readFileSync(CARGO_FILE, 'utf8');
-  cargoRaw = cargoRaw.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${nextVer}$2`);
+  cargoRaw = cargoRaw.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${newVer}$2`);
   fs.writeFileSync(CARGO_FILE, cargoRaw, 'utf8');
 
-  console.log(`[release] Bumped version: ${cur} -> ${nextVer} (versionCode=${nextCode})`);
-  return nextVer;
+  console.log(`[release] Версия обновлена: ${cur} -> ${newVer} (versionCode=${nextCode})`);
+  return newVer;
+}
+
+async function promptInteractiveOptions() {
+  const curVer = readCurrentVersion();
+  const nextVer = nextPatchVersion(curVer);
+  const rl = readline.createInterface({ input, output });
+  try {
+    console.log('');
+    console.log('==================================================================');
+    console.log(`  Публикация релиза sergPlayer Lite  |  Текущая версия: ${curVer}`);
+    console.log(`  Репозиторий: https://github.com/${REPO}`);
+    console.log('==================================================================');
+    console.log('');
+    console.log('Шаг 1. Версия релиза:');
+    console.log(`  1 - Увеличить версию +1 (${curVer} -> ${nextVer})`);
+    console.log('  2 - Указать свой номер версии (X.Y.Z)');
+    console.log(`  3 - Оставить текущую версию (${curVer})`);
+    console.log('  0 - Выход');
+
+    let bump = false;
+    let customVersion = '';
+    while (true) {
+      const ans = (await rl.question('\nВыберите действие [1/2/3/0]: ')).trim();
+      if (ans === '0') process.exit(0);
+      if (ans === '1') {
+        bump = true;
+        break;
+      }
+      if (ans === '2') {
+        const v = (await rl.question('Введите версию (формат X.Y.Z, например 5.1.0): ')).trim();
+        if (/^\d+\.\d+\.\d+$/.test(v)) {
+          customVersion = v;
+          break;
+        }
+        console.log('[WARN] Некорректный формат. Пример: 5.1.0');
+        continue;
+      }
+      if (ans === '3') break;
+      console.log('[WARN] Введите 1, 2, 3 или 0.');
+    }
+
+    console.log('');
+    console.log('Шаг 2. Режим сборки и публикации:');
+    console.log('  1 - Полный цикл: sync clean -> сборка Rust + APK (--full) -> релиз на GitHub');
+    console.log('  2 - Быстрый: sync clean -> сборка только Android APK (без Rust) -> релиз на GitHub');
+    console.log('  3 - Только загрузка готовых APK из dist\\ -> релиз на GitHub (без сборки и sync)');
+    console.log('  4 - Sync clean + загрузка готовых APK из dist\\ -> релиз на GitHub (без сборки)');
+    console.log('  0 - Выход');
+
+    let buildMode = 'full';
+    let skipSync = false;
+    while (true) {
+      const ans = (await rl.question('\nВыберите режим [1/2/3/4/0]: ')).trim();
+      if (ans === '0') process.exit(0);
+      if (ans === '1') {
+        buildMode = 'full';
+        skipSync = false;
+        break;
+      }
+      if (ans === '2') {
+        buildMode = 'android';
+        skipSync = false;
+        break;
+      }
+      if (ans === '3') {
+        buildMode = 'skip';
+        skipSync = true;
+        break;
+      }
+      if (ans === '4') {
+        buildMode = 'skip';
+        skipSync = false;
+        break;
+      }
+      console.log('[WARN] Введите 1, 2, 3, 4 или 0.');
+    }
+
+    const notes = (await rl.question('\nШаг 3. Описание релиза (Enter — сгенерировать автоматически): ')).trim();
+
+    return {
+      interactive: true,
+      bump,
+      customVersion,
+      buildMode,
+      skipSync,
+      notes,
+    };
+  } finally {
+    rl.close();
+  }
+}
+
+function buildAndroidApkOnly() {
+  const androidDir = path.join(ROOT, 'android');
+  const distDir = path.join(ROOT, 'dist');
+  const relDir = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release');
+  runChecked('gradlew.bat', ['assembleRelease', '--no-daemon'], androidDir, {
+    JAVA_HOME: 'D:\\Android\\jdk-17',
+    ANDROID_HOME: 'D:\\Android\\Sdk',
+    ANDROID_SDK_ROOT: 'D:\\Android\\Sdk',
+  });
+  fs.mkdirSync(distDir, { recursive: true });
+  for (const name of fs.readdirSync(relDir)) {
+    if (name.endsWith('.apk')) {
+      fs.copyFileSync(path.join(relDir, name), path.join(distDir, name));
+    }
+  }
+  const adbApkDir = path.join(distDir, 'ADB_APK');
+  const arm32 = path.join(distDir, 'app-armeabi-v7a-release.apk');
+  if (fs.existsSync(adbApkDir) && fs.existsSync(arm32)) {
+    fs.copyFileSync(arm32, path.join(adbApkDir, 'app-armeabi-v7a-release.apk'));
+  }
 }
 
 function getGitHubToken() {
@@ -132,8 +262,17 @@ async function uploadReleaseAsset(uploadUrlTemplate, token, filename, buf, conte
 }
 
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const version = opts.bump ? bumpPatchVersion() : readCurrentVersion();
+  let opts = parseArgs(process.argv.slice(2));
+  if (opts.interactive) {
+    opts = await promptInteractiveOptions();
+  }
+
+  let version = readCurrentVersion();
+  if (opts.customVersion) {
+    version = applyVersion(opts.customVersion);
+  } else if (opts.bump) {
+    version = applyVersion(nextPatchVersion(version));
+  }
   const tag = `v${version}`;
 
   if (!opts.skipSync) {
@@ -144,9 +283,12 @@ async function main() {
     }
   }
 
-  if (!opts.skipBuild) {
-    console.log('[release] Building --full Android APKs...');
+  if (opts.buildMode === 'full') {
+    console.log('[release] Building --full Rust core + Android APKs...');
     runChecked('cmd.exe', ['/c', `"${path.join(ROOT, 'build-all.bat')}"`, '--full']);
+  } else if (opts.buildMode === 'android') {
+    console.log('[release] Building Android Release APKs only (reusing existing jniLibs)...');
+    buildAndroidApkOnly();
   }
 
   const distDir = path.join(ROOT, 'dist');
