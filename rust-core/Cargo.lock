@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "sergcore"
-version = "5.0.0"
+version = "5.0.1"
 dependencies = [
  "android_logger",
  "axum",

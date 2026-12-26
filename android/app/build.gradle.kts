@@ -11,8 +11,8 @@ android {
         applicationId = "com.sergplayer.lite"
         minSdk = 21
         targetSdk = 35
-        versionCode = 50000
-        versionName = "5.0.0-lite"
+        versionCode = 50001
+        versionName = "5.0.1-lite"
         multiDexEnabled = true
     }
 
