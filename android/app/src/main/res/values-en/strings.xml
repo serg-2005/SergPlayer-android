@@ -420,4 +420,19 @@
     <string name="update_uptodate">You have the latest version (%1$s)</string>
     <string name="update_error">Update check or download failed: %1$s</string>
     <string name="update_install_perm_hint">Allow app installs from sergPlayer Lite, then press Back</string>
+    <string name="tv_channels_title">Android TV Home Channels</string>
+    <string name="tv_channels_desc">Publish showcase rows to the Android TV home screen</string>
+    <string name="tv_channels_count">Selected: %1$d</string>
+    <string name="tv_channels_publish_now">Publish / refresh now</string>
+    <string name="tv_channels_published">Published home channels: %1$d</string>
+    <string name="tv_channels_cleared">Channels removed from home screen</string>
+    <string name="tv_channels_unsupported">Available on Android TV 8.0+ only</string>
+    <string name="tv_channels_hint">Select showcase rows to publish. Enable additional channels in “Customize channels” on the Android TV home screen.</string>
+    <string name="tv_type_movie">Movie</string>
+    <string name="tv_type_series">Series</string>
+    <string name="tv_type_cartoon">Cartoon</string>
+    <string name="tv_type_anime">Anime</string>
+    <string name="tv_type_tvshow">TV Show</string>
+    <string name="tv_type_humor">Comedy</string>
+    <string name="tv_type_doc">Documentary</string>
 </resources>

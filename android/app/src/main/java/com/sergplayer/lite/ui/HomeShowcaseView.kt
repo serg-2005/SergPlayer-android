@@ -979,6 +979,9 @@ object HomeShowcaseView {
                 if (needSecondRender) {
                     renderLanes(restoreFocus = true)
                 }
+                if (rawHomeRows.isNotEmpty()) {
+                    com.sergplayer.lite.tv.TvChannelManager.syncFromHomeRowsAsync(activity, rawHomeRows)
+                }
             }
         }
 

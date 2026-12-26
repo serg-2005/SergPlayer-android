@@ -171,6 +171,10 @@ class MainActivity : Activity() {
         buildShell()
         loadAppSettings {
             applyThemeToShell()
+            if (handleDeepLinkIntent(intent)) {
+                if (isFreshStart) AppUpdater.checkOnStartup(this, scope)
+                return@loadAppSettings
+            }
             val lastCat = if (isFreshStart && UiScaleHelper.isOpenLastCatalogEnabled(this)) {
                 UiScaleHelper.getLastCatalog(this)
             } else {
@@ -194,6 +198,49 @@ class MainActivity : Activity() {
                 AppUpdater.checkOnStartup(this, scope)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
+    }
+
+    private fun handleDeepLinkIntent(inIntent: Intent?): Boolean {
+        val uri = inIntent?.data ?: return false
+        if (!uri.scheme.equals("sergplayer", ignoreCase = true)) return false
+        when (uri.host?.lowercase(Locale.US)) {
+            "card" -> {
+                val cardUrl = uri.getQueryParameter("url").orEmpty().trim()
+                if (cardUrl.isEmpty()) return false
+                val title = uri.getQueryParameter("title").orEmpty().trim()
+                val poster = uri.getQueryParameter("poster").orEmpty().trim()
+                val desc = uri.getQueryParameter("desc").orEmpty().trim()
+                val cat = uri.getQueryParameter("cat").orEmpty().trim()
+                pageBackStack.clear()
+                currentPageEntry = null
+                navigate("home")
+                openCatalogPage(
+                    url = cardUrl,
+                    titleFallback = title,
+                    sourceType = "auto",
+                    isRoot = false,
+                    forceListView = true,
+                    pageDescription = desc,
+                    pagePoster = poster,
+                    openerView = "grid",
+                    categoryLabel = cat,
+                )
+                return true
+            }
+            "home" -> {
+                pageBackStack.clear()
+                currentPageEntry = null
+                navigate("home")
+                return true
+            }
+        }
+        return false
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

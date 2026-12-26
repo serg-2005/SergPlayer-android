@@ -11,8 +11,8 @@ android {
         applicationId = "com.sergplayer.lite"
         minSdk = 21
         targetSdk = 35
-        versionCode = 50002
-        versionName = "5.0.2-lite"
+        versionCode = 50003
+        versionName = "5.0.3-lite"
         multiDexEnabled = true
     }
 
@@ -68,6 +68,7 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.tvprovider:tvprovider:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 

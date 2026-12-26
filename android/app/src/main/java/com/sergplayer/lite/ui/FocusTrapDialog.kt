@@ -77,6 +77,11 @@ object FocusTrapDialog {
         }
     }
 
+    private fun focusView(v: View?): Boolean {
+        if (v == null) return false
+        return if (v.isInTouchMode) v.requestFocusFromTouch() else v.requestFocus()
+    }
+
     private fun buildShell(activity: Activity, title: String, widthDp: Int = 520): Triple<Dialog, LinearLayout, LinearLayout> {
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -136,7 +141,7 @@ object FocusTrapDialog {
                 val focusables = collectFocusables(root)
                 if (focusables.isEmpty()) return@setOnKeyListener true
                 if (cur == null || !focusables.contains(cur)) {
-                    focusables[0].requestFocus()
+                    focusView(focusables[0])
                     return@setOnKeyListener true
                 }
                 // Try spatial 2D focus search clamped strictly inside dialog root first
@@ -148,7 +153,7 @@ object FocusTrapDialog {
                 }
                 val spatial = cur.focusSearch(dir)
                 if (spatial != null && focusables.contains(spatial)) {
-                    spatial.requestFocus()
+                    focusView(spatial)
                     return@setOnKeyListener true
                 }
                 // Fallback for UP/DOWN: step to previous/next row (distinct Y center) or clamp inside modal
@@ -163,7 +168,7 @@ object FocusTrapDialog {
                         val loc = IntArray(2); cand.getLocationInWindow(loc)
                         val cy = loc[1] + cand.height / 2
                         if (kotlin.math.abs(cy - curY) > dp(activity, 12)) {
-                            cand.requestFocus()
+                            focusView(cand)
                             return@setOnKeyListener true
                         }
                         i += step
@@ -185,7 +190,7 @@ object FocusTrapDialog {
                     } else {
                         (rIdx - 1).coerceAtLeast(0)
                     }
-                    sameRow[nextR].requestFocus()
+                    focusView(sameRow[nextR])
                 }
                 return@setOnKeyListener true
             }
@@ -197,14 +202,14 @@ object FocusTrapDialog {
     fun collectFocusables(view: View): List<View> {
         val out = mutableListOf<View>()
         if (view.visibility != View.VISIBLE) return out
-        if (view.isFocusable && view.isEnabled) {
-            out.add(view)
-            return out
-        }
-        if (view is ViewGroup) {
+        if (view is ViewGroup && view.descendantFocusability != ViewGroup.FOCUS_BLOCK_DESCENDANTS) {
             for (i in 0 until view.childCount) {
                 out.addAll(collectFocusables(view.getChildAt(i)))
             }
+            if (out.isNotEmpty()) return out
+        }
+        if (view.isFocusable && view.isEnabled) {
+            out.add(view)
         }
         return out
     }
@@ -243,7 +248,7 @@ object FocusTrapDialog {
             topMargin = dp(activity, 6)
         })
         dialog.show()
-        (initialFocus ?: close).requestFocus()
+        focusView(initialFocus ?: close)
         return dialog
     }
 

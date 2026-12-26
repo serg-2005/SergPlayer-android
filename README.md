@@ -15,6 +15,7 @@
 ### Описание проекта
 
 **sergPlayer Lite** — оптимизированный медиаплеер и медиапортал для Android TV и ТВ-приставок. Приложение построено на гибридной архитектуре: нативный интерфейс Android Views (без WebView и тяжёлых фреймворков) в сочетании с высокопроизводительным ядром на **Rust** (`libsergcore.so`), обеспечивающим минимальное потребление оперативной памяти и стабильную работу на устройствах с ограниченными ресурсами.
+[Версия для WebOS](https://github.com/serg-2005/sergPlayer)
 
 ### Системные требования
 
@@ -56,6 +57,7 @@
 ### Overview
 
 **sergPlayer Lite** is a lightweight media player and media portal for Android TV and TV boxes. It combines a native Android Views UI (no WebView overhead) with a high-performance **Rust** core (`libsergcore.so`), designed for low RAM consumption and smooth operation even on entry-level 1 GB RAM devices.
+[WebOS version](https://github.com/serg-2005/sergPlayer)
 
 ### System Requirements
 

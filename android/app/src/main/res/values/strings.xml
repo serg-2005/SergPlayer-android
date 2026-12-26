@@ -420,4 +420,19 @@
     <string name="update_uptodate">Установлена последняя версия (%1$s)</string>
     <string name="update_error">Не удалось проверить или загрузить обновление: %1$s</string>
     <string name="update_install_perm_hint">Разрешите установку из этого источника для sergPlayer Lite, затем вернитесь назад</string>
+    <string name="tv_channels_title">Каналы главного экрана Android TV</string>
+    <string name="tv_channels_desc">Публикация рядов витрины на главном экране телевизора</string>
+    <string name="tv_channels_count">Выбрано: %1$d</string>
+    <string name="tv_channels_publish_now">Опубликовать / обновить</string>
+    <string name="tv_channels_published">Опубликовано каналов на главном экране: %1$d</string>
+    <string name="tv_channels_cleared">Каналы удалены с главного экрана</string>
+    <string name="tv_channels_unsupported">Доступно только на Android TV 8.0+</string>
+    <string name="tv_channels_hint">Отметьте разделы витрины для публикации. После публикации включите нужные каналы в «Настроить каналы» на главном экране Android TV.</string>
+    <string name="tv_type_movie">Фильм</string>
+    <string name="tv_type_series">Сериал</string>
+    <string name="tv_type_cartoon">Мультфильм</string>
+    <string name="tv_type_anime">Аниме</string>
+    <string name="tv_type_tvshow">Телешоу</string>
+    <string name="tv_type_humor">Юмор</string>
+    <string name="tv_type_doc">Документальное</string>
 </resources>

@@ -135,6 +135,7 @@ class PlayerActivity : Activity() {
     private lateinit var btnScroll: android.widget.HorizontalScrollView
     private lateinit var buttonsRow: LinearLayout
     private lateinit var btnPlayPause: FrameLayout
+    private lateinit var btnSubs: FrameLayout
     private lateinit var btnFavBottom: FrameLayout
     private lateinit var bSpeedDown: FrameLayout
     private lateinit var bSpeedUp: FrameLayout
@@ -153,6 +154,7 @@ class PlayerActivity : Activity() {
     private lateinit var subPreviewTv: TextView
     private lateinit var subSettingsOverlay: FrameLayout
     private lateinit var subSettingsPanel: LinearLayout
+    private val subSettingsRows = mutableListOf<List<View>>()
     private lateinit var subFontValTv: TextView
     private lateinit var subLineHeightValTv: TextView
     private lateinit var subBottomValTv: TextView
@@ -571,7 +573,8 @@ class PlayerActivity : Activity() {
         val bList = makePlayerIconBtn(R.drawable.ic_player_channels, getString(R.string.player_btn_channels)) { openChannelDrawer() }
         val bInfo = makePlayerIconBtn(R.drawable.ic_player_info, getString(R.string.player_btn_info)) { toggleInfoPanel() }
         val bAudio = makePlayerIconBtn(R.drawable.ic_player_audio, getString(R.string.player_btn_audio)) { showTrackPicker(C.TRACK_TYPE_AUDIO) }
-        val bSubs = makePlayerIconBtn(R.drawable.ic_player_subs, getString(R.string.player_btn_subs)) { openSubtitlesDialog() }
+        btnSubs = makePlayerIconBtn(R.drawable.ic_player_subs, getString(R.string.player_btn_subs)) { openSubtitlesDialog() }
+        val bSubs = btnSubs
         val bQuality = makePlayerIconBtn(R.drawable.ic_player_quality, getString(R.string.player_btn_quality)) { showQualityPicker() }
 
         val speedPill = LinearLayout(this).apply {
@@ -1852,13 +1855,17 @@ class PlayerActivity : Activity() {
             }
         }
         options.add(FocusTrapDialog.Option("__sub_settings__", getString(R.string.settings_subtitles)))
-        FocusTrapDialog.showSelect(this, getString(R.string.player_sub_tracks), options, selectedVal) { picked ->
+        var openingSubSettings = false
+        val dlg = FocusTrapDialog.showSelect(this, getString(R.string.player_sub_tracks), options, selectedVal) { picked ->
             when (picked.value) {
                 "__off__" -> {
                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                 }
-                "__sub_settings__" -> openSubSettingsPanel()
+                "__sub_settings__" -> {
+                    openingSubSettings = true
+                    openSubSettingsPanel()
+                }
                 else -> {
                     val (group, trackIdx) = trackRefs.getOrNull(picked.value.toIntOrNull() ?: -1) ?: return@showSelect
                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
@@ -1866,6 +1873,15 @@ class PlayerActivity : Activity() {
                         .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIdx))
                         .build()
                 }
+            }
+        }
+        dlg.setOnDismissListener {
+            if (!openingSubSettings && osdVisible && osdButtonsMode) {
+                bottomOverlay.postDelayed({
+                    if (osdVisible && osdButtonsMode && subSettingsOverlay.visibility != View.VISIBLE) {
+                        focusControl(btnSubs)
+                    }
+                }, 40L)
             }
         }
     }
@@ -1948,10 +1964,13 @@ class PlayerActivity : Activity() {
 
     private fun buildSubSettingsOverlay() {
         val t = ThemeEngine.tokens
+        subSettingsRows.clear()
         subSettingsOverlay = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             visibility = View.GONE
             isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             setOnClickListener { closeSubSettingsPanel() }
         }
         subSettingsPanel = LinearLayout(this).apply {
@@ -1963,6 +1982,8 @@ class PlayerActivity : Activity() {
             }
             setPadding(dp(18), dp(16), dp(18), dp(16))
             isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
         subSettingsPanel.addView(TextView(this).apply {
@@ -2011,6 +2032,7 @@ class PlayerActivity : Activity() {
             row.addView(valTv)
             row.addView(incBtn)
             subSettingsPanel.addView(row)
+            subSettingsRows.add(listOf(decBtn, incBtn))
         }
 
         addStepperRow(
@@ -2069,6 +2091,7 @@ class PlayerActivity : Activity() {
             "green" to R.string.sub_color_green,
         )
         subColorButtons.clear()
+        val colorRowBtns = mutableListOf<View>()
         colors.forEachIndexed { idx, (key, resId) ->
             val swatchColor = subtitleColorForKey(key)
             val btn = UiIcons.makeToolbarButton(
@@ -2090,10 +2113,12 @@ class PlayerActivity : Activity() {
                 }
             }
             subColorButtons[key] = btn
+            colorRowBtns.add(btn)
             colorBtnsRow.addView(btn, LinearLayout.LayoutParams(0, dp(34), 1f).apply {
                 if (idx < colors.lastIndex) marginEnd = dp(5)
             })
         }
+        subSettingsRows.add(colorRowBtns)
         colorRow.addView(colorBtnsRow)
         subSettingsPanel.addView(colorRow)
 
@@ -2134,6 +2159,7 @@ class PlayerActivity : Activity() {
         footer.addView(resetBtn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(8) })
         footer.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)))
         subSettingsPanel.addView(footer)
+        subSettingsRows.add(listOf(resetBtn, closeBtn))
 
         subSettingsOverlay.addView(subSettingsPanel, FrameLayout.LayoutParams(dp(410), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
             topMargin = dp(44)
@@ -2172,6 +2198,11 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun focusControl(view: View?): Boolean {
+        if (view == null) return false
+        return if (view.isInTouchMode) view.requestFocusFromTouch() else view.requestFocus()
+    }
+
     private fun openSubSettingsPanel() {
         infoPanel.visibility = View.GONE
         drawerOverlay.visibility = View.GONE
@@ -2180,14 +2211,25 @@ class PlayerActivity : Activity() {
         applySubtitleStyle()
         subPreviewTv.visibility = View.VISIBLE
         subSettingsOverlay.visibility = View.VISIBLE
+        val firstBtn = subSettingsRows.firstOrNull()?.firstOrNull()
         subSettingsPanel.post {
-            FocusTrapDialog.collectFocusables(subSettingsPanel).firstOrNull()?.requestFocus()
+            if (subSettingsOverlay.visibility == View.VISIBLE) focusControl(firstBtn)
         }
+        // Also retry after Dialog.dismiss() returns window focus to PlayerActivity
+        subSettingsPanel.postDelayed({
+            if (subSettingsOverlay.visibility == View.VISIBLE) {
+                val cur = currentFocus
+                if (cur == null || subSettingsRows.none { it.contains(cur) }) {
+                    focusControl(firstBtn)
+                }
+            }
+        }, 70L)
     }
 
     private fun closeSubSettingsPanel() {
         subSettingsOverlay.visibility = View.GONE
         subPreviewTv.visibility = View.GONE
+        showOsd(buttonsMode = true, focusTarget = btnSubs)
     }
 
     private fun updateProgressAndStats() {
@@ -2342,7 +2384,7 @@ class PlayerActivity : Activity() {
         } else null
     }
 
-    private fun setOsdVisible(show: Boolean, buttonsMode: Boolean = false) {
+    private fun setOsdVisible(show: Boolean, buttonsMode: Boolean = false, focusTarget: View? = null) {
         osdVisible = show
         osdButtonsMode = show && buttonsMode
         topOverlay.visibility = if (show) View.VISIBLE else View.GONE
@@ -2356,8 +2398,19 @@ class PlayerActivity : Activity() {
             if (osdButtonsMode) {
                 topOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 bottomOverlay.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-                btnPlayPause.requestFocus()
-                btnScroll.post { btnScroll.smoothScrollTo((btnPlayPause.left - dp(24)).coerceAtLeast(0), 0) }
+                val targetBtn = focusTarget ?: btnPlayPause
+                focusControl(targetBtn)
+                btnScroll.post {
+                    val rect = android.graphics.Rect(0, 0, targetBtn.width, targetBtn.height)
+                    buttonsRow.offsetDescendantRectToMyCoords(targetBtn, rect)
+                    val visLeft = btnScroll.scrollX
+                    val visRight = visLeft + btnScroll.width
+                    if (rect.left < visLeft) {
+                        btnScroll.smoothScrollTo((rect.left - dp(12)).coerceAtLeast(0), 0)
+                    } else if (rect.right > visRight) {
+                        btnScroll.smoothScrollTo((rect.right - btnScroll.width + dp(12)).coerceAtLeast(0), 0)
+                    }
+                }
             } else {
                 // Prevent Android from auto-focusing closeTopBtn when OSD transitions GONE -> VISIBLE
                 topOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
@@ -2374,7 +2427,7 @@ class PlayerActivity : Activity() {
         }
     }
 
-    private fun showOsd(buttonsMode: Boolean = false) = setOsdVisible(true, buttonsMode)
+    private fun showOsd(buttonsMode: Boolean = false, focusTarget: View? = null) = setOsdVisible(true, buttonsMode, focusTarget)
 
     private fun seekBy(deltaMs: Long, label: String) {
         val exo = player ?: return
@@ -2414,7 +2467,7 @@ class PlayerActivity : Activity() {
             return super.dispatchKeyEvent(event)
         }
 
-        // 1.5) Focus-trapped inline WebOS Subtitle Settings Panel
+        // 1.5) Focus-trapped inline WebOS Subtitle Settings Panel (2D row/col D-pad navigation)
         if (subSettingsOverlay.visibility == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_PROG_YELLOW) {
                 if (isDown) closeSubSettingsPanel()
@@ -2423,23 +2476,54 @@ class PlayerActivity : Activity() {
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
                 keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
             ) {
-                if (isDown) {
-                    val items = FocusTrapDialog.collectFocusables(subSettingsPanel)
-                    if (items.isNotEmpty()) {
-                        val idx = items.indexOf(currentFocus)
-                        val fwd = keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
-                        val next = if (idx < 0) 0 else (idx + (if (fwd) 1 else -1) + items.size) % items.size
-                        items[next].requestFocus()
+                if (isDown && subSettingsRows.isNotEmpty()) {
+                    val cur = currentFocus
+                    var curRow = -1
+                    var curCol = -1
+                    for (r in subSettingsRows.indices) {
+                        val c = subSettingsRows[r].indexOf(cur)
+                        if (c >= 0) {
+                            curRow = r
+                            curCol = c
+                            break
+                        }
+                    }
+                    if (curRow < 0) {
+                        focusControl(subSettingsRows[0].firstOrNull())
+                    } else {
+                        when (keyCode) {
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                val nextRow = (curRow - 1).coerceAtLeast(0)
+                                val row = subSettingsRows[nextRow]
+                                focusControl(row[curCol.coerceAtMost(row.lastIndex)])
+                            }
+                            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                val nextRow = (curRow + 1).coerceAtMost(subSettingsRows.lastIndex)
+                                val row = subSettingsRows[nextRow]
+                                focusControl(row[curCol.coerceAtMost(row.lastIndex)])
+                            }
+                            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                val row = subSettingsRows[curRow]
+                                focusControl(row[(curCol - 1).coerceAtLeast(0)])
+                            }
+                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                val row = subSettingsRows[curRow]
+                                focusControl(row[(curCol + 1).coerceAtMost(row.lastIndex)])
+                            }
+                        }
                     }
                 }
                 return true
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
-                val cur = currentFocus
-                if (cur != null && FocusTrapDialog.collectFocusables(subSettingsPanel).contains(cur)) {
-                    return super.dispatchKeyEvent(event)
+                if (isDown) {
+                    val cur = currentFocus
+                    if (cur != null && subSettingsRows.any { it.contains(cur) }) {
+                        cur.performClick()
+                    } else {
+                        focusControl(subSettingsRows.firstOrNull()?.firstOrNull())
+                    }
                 }
-                if (isDown) FocusTrapDialog.collectFocusables(subSettingsPanel).firstOrNull()?.requestFocus()
                 return true
             }
             return true
@@ -2663,7 +2747,7 @@ class PlayerActivity : Activity() {
                         (idx - 1).coerceAtLeast(0)
                     }
                     val target = playerButtons[nextIdx]
-                    target.requestFocus()
+                    focusControl(target)
                     btnScroll.post {
                         val rect = android.graphics.Rect(0, 0, target.width, target.height)
                         buttonsRow.offsetDescendantRectToMyCoords(target, rect)
@@ -2707,13 +2791,16 @@ class PlayerActivity : Activity() {
                 if (cur == null || !playerButtons.contains(cur)) {
                     if (isDown) {
                         togglePause()
-                        btnPlayPause.requestFocus()
+                        focusControl(btnPlayPause)
                         resetOsdAutoHide()
                     }
                     true
                 } else {
-                    resetOsdAutoHide()
-                    super.dispatchKeyEvent(event)
+                    if (isDown) {
+                        resetOsdAutoHide()
+                        cur.performClick()
+                    }
+                    true
                 }
             }
             else -> if (isUp && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) true else super.dispatchKeyEvent(event)

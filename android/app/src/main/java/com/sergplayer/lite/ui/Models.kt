@@ -169,6 +169,7 @@ data class UiMediaItem(
             val badge = stripLowQualityFromBadge(rawBadge)
 
             val rawCopy = JSONObject(o.toString()).apply {
+                put("catalogKind", o.optString("kind", ""))
                 put("id", "novinki:$id")
                 put("name", if (badge.isNotEmpty()) "$title [$badge]" else title)
                 put("url", itemUrl)

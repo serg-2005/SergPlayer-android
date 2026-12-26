@@ -652,6 +652,21 @@ object SettingsScreens {
             val activeSkinId = s.optString("skin", "default")
             val customJson = s.optString("customSkinsJson", "[]")
             ThemeEngine.applyFromSettings(activeSkinId, customJson)
+            if (com.sergplayer.lite.tv.TvChannelManager.isSupported(activity)) {
+                val enabledCount = com.sergplayer.lite.tv.TvChannelManager.getEnabledRowIds(activity).size
+                addSettingRow(
+                    activity = activity,
+                    box = box,
+                    title = activity.getString(R.string.tv_channels_title),
+                    subtitle = activity.getString(R.string.tv_channels_desc),
+                    value = activity.getString(R.string.tv_channels_count, enabledCount),
+                ) {
+                    showTvChannelsDialog(activity, scope) {
+                        renderUiTab(activity, scope, box, true, onUpFromFirst, focusFirst, onUiScaleChanged, onSettingsChanged)
+                    }
+                }
+            }
+
             val allSkins = ThemeEngine.allSkins()
             val activeSkinName = allSkins.firstOrNull { it.id == activeSkinId }?.name ?: activeSkinId
 
@@ -1282,6 +1297,105 @@ object SettingsScreens {
             } else {
                 Toast.makeText(activity, activity.getString(R.string.feedback_sent_fail, result), Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    private fun showTvChannelsDialog(
+        activity: Activity,
+        scope: CoroutineScope,
+        onUpdated: () -> Unit,
+    ) {
+        val options = com.sergplayer.lite.tv.TvChannelManager.defaultChannelOptions(activity)
+        val selected = com.sergplayer.lite.tv.TvChannelManager.getEnabledRowIds(activity).toMutableSet()
+        val t = ThemeEngine.tokens
+
+        FocusTrapDialog.showCustom(
+            activity,
+            activity.getString(R.string.tv_channels_title),
+            widthDp = 560,
+        ) { dlg, body ->
+            body.addView(TextView(activity).apply {
+                text = activity.getString(R.string.tv_channels_hint)
+                setTextColor(t.text2)
+                typeface = ThemeEngine.typeface()
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(0, 0, 0, dp(activity, 10))
+            })
+
+            val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            var firstBtn: View? = null
+            for (opt in options) {
+                val btn = FocusTrapDialog.makeButton(activity, "").apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    fun refreshLabel() {
+                        val on = opt.id in selected
+                        text = if (on) "☑  ${opt.title}" else "☐  ${opt.title}"
+                        setTextColor(if (on) t.accent else t.text)
+                    }
+                    refreshLabel()
+                    setOnClickListener {
+                        if (opt.id in selected) selected.remove(opt.id) else selected.add(opt.id)
+                        com.sergplayer.lite.tv.TvChannelManager.setEnabledRowIds(activity, selected)
+                        refreshLabel()
+                    }
+                }
+                if (firstBtn == null) firstBtn = btn
+                listCol.addView(
+                    btn,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(activity, 6)
+                    },
+                )
+            }
+            val scroll = ScrollView(activity).apply {
+                isVerticalScrollBarEnabled = true
+                isFocusable = false
+                addView(listCol)
+            }
+            body.addView(
+                scroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 250)).apply {
+                    bottomMargin = dp(activity, 12)
+                },
+            )
+
+            val btnRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+            }
+            val publishBtn = FocusTrapDialog.makeButton(
+                activity,
+                activity.getString(R.string.tv_channels_publish_now),
+                primary = true,
+            ).apply {
+                setOnClickListener {
+                    com.sergplayer.lite.tv.TvChannelManager.setEnabledRowIds(activity, selected)
+                    dlg.dismiss()
+                    scope.launch {
+                        val count = withContext(Dispatchers.IO) {
+                            com.sergplayer.lite.tv.TvChannelManager.syncNowBlocking(activity)
+                        }
+                        Toast.makeText(
+                            activity,
+                            if (count > 0) activity.getString(R.string.tv_channels_published, count)
+                            else activity.getString(R.string.tv_channels_cleared),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        onUpdated()
+                    }
+                }
+            }
+            val closeBtn = FocusTrapDialog.makeButton(activity, activity.getString(R.string.common_close)).apply {
+                setOnClickListener {
+                    dlg.dismiss()
+                    com.sergplayer.lite.tv.TvChannelManager.syncInBackground(activity)
+                    onUpdated()
+                }
+            }
+            btnRow.addView(publishBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(activity, 8) })
+            btnRow.addView(closeBtn)
+            body.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            firstBtn ?: publishBtn
         }
     }
 
