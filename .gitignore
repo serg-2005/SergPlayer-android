@@ -1,0 +1,30 @@
+# Private / built-in parser modules (excluded from clean GitHub source repo)
+rust-core/builtin_modules/
+
+# Build artifacts & compiled APKs (distributed via GitHub Releases, not git)
+dist/
+dist-clean/
+dist-home/
+*.apk
+*.aab
+*.ipk
+*.so
+android/app/src/main/jniLibs/
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+rust-core/target/
+third_party/seedpipe/target/
+
+# Signing keys, secrets, IDE & logs
+*.keystore
+*.jks
+.env
+.env.*
+*.log
+*.bat
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

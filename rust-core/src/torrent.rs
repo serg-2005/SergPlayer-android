@@ -1,0 +1,451 @@
+//! Embedded Seedpipe torrent engine + localhost HTTP Range streaming & `/relay`
+//! endpoint on a single loopback socket (`127.0.0.1:7373..=7380` or ephemeral).
+
+use crate::models::{TorrentFileInfo, TorrentStatusInfo};
+use crate::net::NetClient;
+use axum::{
+    Router,
+    body::Body,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use futures::StreamExt;
+use seedpipe_engine::{AddOptions, Engine, EngineConfig, Link};
+use seedpipe_wire::Id20;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+const VIDEO_EXTS: &[&str] = &[
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".wmv", ".flv",
+];
+const SUB_EXTS: &[&str] = &[".srt", ".vtt", ".ass", ".ssa", ".sub"];
+
+pub struct SeedpipeController {
+    total_ram_mb: u64,
+    is_low_ram: bool,
+    net: NetClient,
+    state: Arc<Mutex<Option<RunningSeedpipe>>>,
+    override_cache_mb: Arc<Mutex<i64>>,
+    override_max_peers: Arc<Mutex<i64>>,
+}
+
+struct RunningSeedpipe {
+    port: u16,
+    engine: Engine,
+    cache_cap_bytes: u64,
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+impl SeedpipeController {
+    pub fn new(total_ram_mb: u64, is_low_ram: bool, net: NetClient) -> Self {
+        Self {
+            total_ram_mb,
+            is_low_ram,
+            net,
+            state: Arc::new(Mutex::new(None)),
+            override_cache_mb: Arc::new(Mutex::new(0)),
+            override_max_peers: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    pub fn recommended_budget(&self) -> (u64, usize) {
+        let user_mb = self.override_cache_mb.lock().map(|v| *v).unwrap_or(0);
+        let user_peers = self.override_max_peers.lock().map(|v| *v).unwrap_or(0);
+        let auto_mb = if self.is_low_ram || self.total_ram_mb <= 1280 {
+            28
+        } else if self.total_ram_mb <= 2200 {
+            48
+        } else {
+            64
+        };
+        let auto_peers = if self.is_low_ram || self.total_ram_mb <= 1280 {
+            35
+        } else if self.total_ram_mb <= 2200 {
+            60
+        } else {
+            80
+        };
+        let mb = if user_mb > 0 {
+            user_mb.clamp(16, 256) as u64
+        } else {
+            auto_mb
+        };
+        let peers = if user_peers > 0 {
+            user_peers.clamp(10, 150) as usize
+        } else {
+            auto_peers
+        };
+        (mb << 20, peers)
+    }
+
+    pub fn set_config(&self, cache_mb: i64, max_peers: i64) {
+        if let Ok(mut c) = self.override_cache_mb.lock() {
+            *c = cache_mb;
+        }
+        if let Ok(mut p) = self.override_max_peers.lock() {
+            *p = max_peers;
+        }
+    }
+
+    pub fn current_port(&self) -> u16 {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.port))
+            .unwrap_or(0)
+    }
+
+    pub fn cache_cap_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.cache_cap_bytes))
+            .unwrap_or_else(|| self.recommended_budget().0)
+    }
+
+    pub async fn ensure_started(&self) -> Result<u16, String> {
+        if let Ok(g) = self.state.lock()
+            && let Some(r) = g.as_ref()
+        {
+            return Ok(r.port);
+        }
+
+        let (cache_bytes, peer_target) = self.recommended_budget();
+        let mut cfg = EngineConfig::tv();
+        cfg.cache_bytes = cache_bytes;
+        cfg.peer_target = peer_target;
+        cfg.hash_threads = Some(1);
+        // Disable aggressive cache burst on 1 GB TV boxes so LMK never kills the player.
+        cfg.cache_burst_bytes = if self.is_low_ram || self.total_ram_mb <= 1280 {
+            0
+        } else {
+            32 << 20
+        };
+        cfg.burst_allowance = 0;
+
+        let engine = Engine::start(cfg).await;
+
+        let mut bound = None;
+        for port in 7373u16..=7380 {
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+                bound = Some(l);
+                break;
+            }
+        }
+        let listener = match bound {
+            Some(l) => l,
+            None => TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("bind seedpipe http: {e}"))?,
+        };
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+        let relay_router = Router::new()
+            .route("/relay", get(relay_handler).head(relay_handler))
+            .with_state(self.net.clone());
+
+        let app = seedpipe_httpd::router(engine.clone()).merge(relay_router);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        if let Ok(mut g) = self.state.lock() {
+            *g = Some(RunningSeedpipe {
+                port,
+                engine,
+                cache_cap_bytes: cache_bytes,
+                stop_tx: Some(stop_tx),
+            });
+        }
+        Ok(port)
+    }
+
+    pub async fn add_torrent(&self, link_str: &str) -> Result<(String, String, Vec<TorrentFileInfo>), String> {
+        let port = self.ensure_started().await?;
+        let engine = {
+            let g = self.state.lock().map_err(|e| e.to_string())?;
+            g.as_ref()
+                .ok_or_else(|| "Seedpipe not started".to_string())?
+                .engine
+                .clone()
+        };
+
+        let link = if link_str.starts_with("http://") || link_str.starts_with("https://") {
+            let bytes = self
+                .net
+                .fetch_bytes_raw(link_str, &crate::net::HttpFetchOptions::default())
+                .await?;
+            Link::Torrent(bytes)
+        } else if link_str.starts_with("magnet:")
+            && let Some(xs_url) = extract_magnet_xs(link_str)
+        {
+            let opts = crate::net::HttpFetchOptions {
+                timeout_ms: Some(6_000),
+                ..Default::default()
+            };
+            match self.net.fetch_bytes_raw(&xs_url, &opts).await {
+                Ok(bytes) if bytes.first() == Some(&b'd') => Link::Torrent(bytes),
+                _ => Link::parse(link_str).map_err(|e| format!("Invalid magnet/torrent: {e}"))?,
+            }
+        } else {
+            Link::parse(link_str).map_err(|e| format!("Invalid magnet/torrent: {e}"))?
+        };
+
+        let opts = AddOptions {
+            temporary: true,
+            ..Default::default()
+        };
+        let handle = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            engine.add_link(&link, opts),
+        )
+        .await
+        .map_err(|_| "Таймаут загрузки метаданных торрента (45 с)".to_string())?
+        .map_err(|e| format!("Seedpipe add failed: {e}"))?;
+
+        let meta = handle.meta();
+        let ih_hex = hex::encode(handle.info_hash().0);
+        let mut files = Vec::new();
+        for (idx, f) in meta.files.iter().enumerate() {
+            if f.padding {
+                continue;
+            }
+            let path = f.path.join("/");
+            let name = f.path.last().cloned().unwrap_or_else(|| path.clone());
+            let lower = name.to_lowercase();
+            let is_video = VIDEO_EXTS.iter().any(|ext| lower.ends_with(ext));
+            let is_subtitle = SUB_EXTS.iter().any(|ext| lower.ends_with(ext));
+            let encoded_name = crate::edge_proxy::url_encode(&name);
+            let stream_url = format!("http://127.0.0.1:{port}/stream/{ih_hex}/{idx}/{encoded_name}");
+            files.push(TorrentFileInfo {
+                index: idx,
+                name,
+                path,
+                size_bytes: f.len,
+                is_video,
+                is_subtitle,
+                stream_url,
+            });
+        }
+        // Sort video episodes naturally (e.g. S01E02 before S01E10)
+        files.sort_by(|a, b| natural_cmp(&a.path, &b.path));
+        Ok((ih_hex, meta.name.clone(), files))
+    }
+
+    pub fn get_status(&self, ih_str: Option<&str>) -> Vec<TorrentStatusInfo> {
+        let Ok(g) = self.state.lock() else {
+            return Vec::new();
+        };
+        let Some(run) = g.as_ref() else {
+            return Vec::new();
+        };
+        let handles = if let Some(s) = ih_str
+            && let Ok(ih) = Id20::from_str(s)
+        {
+            run.engine.get(&ih).into_iter().collect()
+        } else {
+            run.engine.list()
+        };
+        handles
+            .into_iter()
+            .map(|h| {
+                let st = h.status();
+                let meta = h.meta();
+                let piece_len = meta.geometry.piece_len() as u64;
+                let cache_used = (st.pieces_resident as u64).saturating_mul(piece_len);
+                let total_size: u64 = meta.files.iter().map(|f| f.len).sum();
+                let down_bps: u64 = st.streams.iter().map(|s| s.download_bps).sum();
+                let buf_pct = if st.pieces_total > 0 {
+                    (st.pieces_resident as f32 / st.pieces_total as f32) * 100.0
+                } else {
+                    0.0
+                };
+                TorrentStatusInfo {
+                    info_hash: hex::encode(st.info_hash.0),
+                    name: st.name,
+                    state: if let Some(err) = st.error {
+                        format!("error: {err}")
+                    } else if st.asleep {
+                        "idle".into()
+                    } else {
+                        "streaming".into()
+                    },
+                    download_speed_bps: down_bps,
+                    upload_speed_bps: 0,
+                    peers_connected: st.peers,
+                    seeds: st.connected_seeders,
+                    cache_used_bytes: cache_used.min(run.cache_cap_bytes),
+                    cache_cap_bytes: run.cache_cap_bytes,
+                    buffer_progress_pct: buf_pct.clamp(0.0, 100.0),
+                    total_size_bytes: total_size,
+                    downloaded_bytes: st.bytes_received,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn remove_torrent(&self, ih_str: &str) -> Result<(), String> {
+        let ih = Id20::from_str(ih_str).map_err(|e| format!("bad info hash: {e}"))?;
+        let engine = {
+            let g = self.state.lock().map_err(|e| e.to_string())?;
+            g.as_ref().map(|r| r.engine.clone())
+        };
+        if let Some(eng) = engine {
+            eng.remove(&ih).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn trim_memory(&self) {
+        if let Ok(g) = self.state.lock()
+            && let Some(r) = g.as_ref()
+        {
+            r.engine.set_burst_allowance(0);
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        let taken = self.state.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut r) = taken {
+            if let Some(tx) = r.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            r.engine.shutdown().await;
+        }
+    }
+
+    /// Ensures the loopback `/relay` endpoint is running for TLS 1.3 or custom-header media.
+    pub async fn relay_url(&self, target_url: &str, headers: &HashMap<String, String>) -> String {
+        match self.ensure_started().await {
+            Ok(port) => NetClient::build_relay_url(port, target_url, headers),
+            Err(_) => target_url.to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RelayQuery {
+    url: String,
+    h: Option<String>,
+}
+
+async fn relay_handler(
+    State(net): State<NetClient>,
+    req_headers: HeaderMap,
+    Query(q): Query<RelayQuery>,
+) -> Response {
+    if !(q.url.starts_with("http://") || q.url.starts_with("https://")) {
+        return (StatusCode::BAD_REQUEST, "Invalid target URL").into_response();
+    }
+    let client = net.client();
+    let mut builder = client.get(&q.url);
+    if let Some(range) = req_headers.get(header::RANGE) {
+        builder = builder.header(header::RANGE, range.clone());
+    }
+    if let Some(raw_h) = q.h
+        && let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw_h)
+    {
+        for (k, v) in map {
+            builder = builder.header(k, v);
+        }
+    }
+    match builder.send().await {
+        Ok(upstream) => {
+            let status =
+                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp_builder = Response::builder().status(status);
+            for key in [
+                header::CONTENT_TYPE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_RANGE,
+                header::ACCEPT_RANGES,
+            ] {
+                if let Some(val) = upstream.headers().get(&key) {
+                    resp_builder = resp_builder.header(key, val.clone());
+                }
+            }
+            let stream = upstream.bytes_stream().map(|res| {
+                res.map_err(std::io::Error::other)
+            });
+            resp_builder
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("Relay error: {e}")).into_response(),
+    }
+}
+
+fn extract_magnet_xs(magnet: &str) -> Option<String> {
+    let parsed = url::Url::parse(magnet).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("xs") {
+            let trimmed = v.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(&c) = ia.peek() {
+                    if c.is_ascii_digit() {
+                        na.push(c);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut nb = String::new();
+                while let Some(&c) = ib.peek() {
+                    if c.is_ascii_digit() {
+                        nb.push(c);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let va = na.trim_start_matches('0');
+                let vb = nb.trim_start_matches('0');
+                let ord = va.len().cmp(&vb.len()).then_with(|| va.cmp(vb));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                let len_ord = na.len().cmp(&nb.len());
+                if len_ord != std::cmp::Ordering::Equal {
+                    return len_ord;
+                }
+            }
+            (Some(ca), Some(cb)) => {
+                ia.next();
+                ib.next();
+                let la = ca.to_lowercase().next().unwrap_or(ca);
+                let lb = cb.to_lowercase().next().unwrap_or(cb);
+                if la != lb {
+                    return la.cmp(&lb);
+                }
+            }
+        }
+    }
+}

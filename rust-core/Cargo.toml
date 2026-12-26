@@ -1,0 +1,78 @@
+[package]
+name = "sergcore"
+version = "5.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "sergcore"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+full = []
+clean = []
+
+[dependencies]
+# Seedpipe embedded torrent engine (lean: no web-ui, api-docs, lampa, dlna, persist-redb)
+seedpipe-engine = { path = "../third_party/seedpipe/crates/engine" }
+seedpipe-httpd = { path = "../third_party/seedpipe/crates/httpd", default-features = false }
+seedpipe-types = { path = "../third_party/seedpipe/crates/types" }
+seedpipe-wire = { path = "../third_party/seedpipe/crates/wire" }
+
+# Async runtime & HTTP (aligned with seedpipe workspace versions)
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "gzip", "deflate", "brotli", "json", "query", "socks", "stream"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+futures = "0.3.34"
+bytes = "1.12.2"
+url = "2.5.9"
+
+# Serialization & storage
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Parsing: HTML (DOMParser bridge), XML (EPG), gzip, encoding (windows-1251)
+scraper = "0.22"
+quick-xml = "0.37"
+flate2 = "1.0"
+encoding_rs = "0.8"
+regex = "1.11"
+base64 = "0.22"
+ring = "0.17.14"
+hex = "0.4.3"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# Embedded QuickJS for full compatibility with sergPlayer JS parsers
+rquickjs = { version = "0.8", features = ["classes", "array-buffer", "futures", "loader"] }
+
+# Utilities
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+# Android JNI bridge
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+android_logger = "0.14"
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[patch.crates-io]
+librqbit-bencode = { path = "../third_party/seedpipe/vendor/librqbit-bencode" }
+librqbit-dht = { path = "../third_party/seedpipe/vendor/librqbit-dht" }
+librqbit-dualstack-sockets = { path = "../third_party/seedpipe/vendor/librqbit-dualstack-sockets" }
+rquickjs-sys = { path = "../third_party/rquickjs-sys" }
