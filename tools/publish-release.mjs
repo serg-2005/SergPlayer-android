@@ -84,7 +84,7 @@ function getGitHubToken() {
 
   const res = spawnSync('git', ['credential', 'fill'], {
     cwd: ROOT,
-    input: 'protocol=https\nhost=github.com\n\n',
+    input: 'protocol=https\nhost=github.com\nusername=serg-2005\n\n',
     encoding: 'utf8',
   });
   if (res.status === 0 && res.stdout) {
