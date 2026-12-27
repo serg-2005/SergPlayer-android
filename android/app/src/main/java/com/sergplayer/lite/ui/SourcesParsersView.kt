@@ -445,39 +445,99 @@ object SourcesParsersView {
                 activity,
                 activity.getString(R.string.sources_add_parser),
                 listOf(
+                    FocusTrapDialog.Option("local", activity.getString(R.string.sources_parser_local_file)),
                     FocusTrapDialog.Option("url", "${activity.getString(R.string.sources_url_label)} (.js / .zip / .json)"),
                     FocusTrapDialog.Option("code", "JS / JSON"),
                 ),
             ) { pick ->
-                if (pick.value == "url") {
-                    FocusTrapDialog.showInput(activity, activity.getString(R.string.sources_url_label), "", "https://example.com/parser.zip") { url ->
-                        val clean = url.trim()
-                        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) {
-                            Toast.makeText(activity, activity.getString(R.string.sources_url_invalid), Toast.LENGTH_SHORT).show()
-                            return@showInput
+                when (pick.value) {
+                    "local" -> {
+                        val ma = activity as? MainActivity
+                        if (ma == null) {
+                            Toast.makeText(activity, activity.getString(R.string.sources_file_picker_unavailable), Toast.LENGTH_LONG).show()
+                            return@showSelect
                         }
-                        scope.launch {
-                            val r = CoreBridge.call("parsers.installUrl", JSONObject().put("url", clean))
-                            Toast.makeText(
-                                activity,
-                                if (r.optBoolean("ok")) activity.getString(R.string.sources_installed_ok) else r.optString("error"),
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            onSourcesChanged()
-                            reloadData(false)
+                        ma.launchParserFilePicker { uri ->
+                            scope.launch {
+                                val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    var tmpFile: java.io.File? = null
+                                    try {
+                                        var displayName = "parser.zip"
+                                        activity.contentResolver.query(
+                                            uri,
+                                            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                                            null,
+                                            null,
+                                            null,
+                                        )?.use { c ->
+                                            if (c.moveToFirst()) {
+                                                val dn = c.getString(0)
+                                                if (!dn.isNullOrBlank()) displayName = dn
+                                            }
+                                        }
+                                        val safeExt = displayName.substringAfterLast('.', "zip").take(8)
+                                        tmpFile = java.io.File(activity.cacheDir, "picked_parser_${System.currentTimeMillis()}.$safeExt")
+                                        activity.contentResolver.openInputStream(uri)?.use { input ->
+                                            tmpFile!!.outputStream().use { output -> input.copyTo(output) }
+                                        } ?: return@withContext JSONObject().put("ok", false).put("error", "Cannot open stream")
+                                        CoreBridge.callSync(
+                                            "parsers.installLocal",
+                                            JSONObject()
+                                                .put("path", tmpFile!!.absolutePath)
+                                                .put("fileName", displayName),
+                                        )
+                                    } catch (e: Throwable) {
+                                        JSONObject().put("ok", false).put(
+                                            "error",
+                                            activity.getString(R.string.sources_file_read_error, e.message ?: e.javaClass.simpleName),
+                                        )
+                                    } finally {
+                                        runCatching { tmpFile?.delete() }
+                                    }
+                                }
+                                Toast.makeText(
+                                    activity,
+                                    if (res.optBoolean("ok")) activity.getString(R.string.sources_installed_ok) else res.optString("error"),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                if (res.optBoolean("ok")) {
+                                    onSourcesChanged()
+                                    reloadData(false)
+                                }
+                            }
                         }
                     }
-                } else {
-                    FocusTrapDialog.showInput(activity, activity.getString(R.string.sources_parser_hint), "", multiline = true) { code ->
-                        scope.launch {
-                            val r = CoreBridge.call("parsers.installCode", JSONObject().put("code", code))
-                            Toast.makeText(
-                                activity,
-                                if (r.optBoolean("ok")) activity.getString(R.string.sources_installed_ok) else r.optString("error"),
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            onSourcesChanged()
-                            reloadData(false)
+                    "url" -> {
+                        FocusTrapDialog.showInput(activity, activity.getString(R.string.sources_url_label), "", "https://example.com/parser.zip") { url ->
+                            val clean = url.trim()
+                            if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) {
+                                Toast.makeText(activity, activity.getString(R.string.sources_url_invalid), Toast.LENGTH_SHORT).show()
+                                return@showInput
+                            }
+                            scope.launch {
+                                val r = CoreBridge.call("parsers.installUrl", JSONObject().put("url", clean))
+                                Toast.makeText(
+                                    activity,
+                                    if (r.optBoolean("ok")) activity.getString(R.string.sources_installed_ok) else r.optString("error"),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                onSourcesChanged()
+                                reloadData(false)
+                            }
+                        }
+                    }
+                    else -> {
+                        FocusTrapDialog.showInput(activity, activity.getString(R.string.sources_parser_hint), "", multiline = true) { code ->
+                            scope.launch {
+                                val r = CoreBridge.call("parsers.installCode", JSONObject().put("code", code))
+                                Toast.makeText(
+                                    activity,
+                                    if (r.optBoolean("ok")) activity.getString(R.string.sources_installed_ok) else r.optString("error"),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                onSourcesChanged()
+                                reloadData(false)
+                            }
                         }
                     }
                 }

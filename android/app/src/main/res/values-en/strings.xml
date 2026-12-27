@@ -328,6 +328,12 @@
     <string name="sources_name_label">Name</string>
     <string name="sources_url_label">URL</string>
     <string name="sources_parser_hint">URL (.js / .zip / .json) or code</string>
+    <string name="sources_parser_local_file">Local file (.zip / .js / .json)</string>
+    <string name="sources_file_picker_unavailable">No file manager app found on device</string>
+    <string name="sources_file_read_error">Failed to read file: %1$s</string>
+    <string name="settings_jacred_servers">JacRed servers</string>
+    <string name="settings_jacred_servers_desc">Comma-separated addresses for Search and «Find more»</string>
+    <string name="settings_jacred_servers_hint">jac.red, jr.maxvol.pro</string>
     <string name="sources_installed_ok">Installed</string>
     <string name="diag_last_crash">Last crash</string>
     <string name="diag_clear_crash">Clear crash log</string>

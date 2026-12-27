@@ -328,6 +328,12 @@
     <string name="sources_name_label">Название</string>
     <string name="sources_url_label">URL</string>
     <string name="sources_parser_hint">URL (.js / .zip / .json) или код</string>
+    <string name="sources_parser_local_file">Локальный файл (.zip / .js / .json)</string>
+    <string name="sources_file_picker_unavailable">Файловый менеджер не найден на устройстве</string>
+    <string name="sources_file_read_error">Не удалось прочитать файл: %1$s</string>
+    <string name="settings_jacred_servers">Серверы JacRed</string>
+    <string name="settings_jacred_servers_desc">Адреса через запятую для поиска и «Найти ещё»</string>
+    <string name="settings_jacred_servers_hint">jac.red, jr.maxvol.pro</string>
     <string name="sources_installed_ok">Установлено</string>
     <string name="diag_last_crash">Последний сбой</string>
     <string name="diag_clear_crash">Очистить лог сбоя</string>

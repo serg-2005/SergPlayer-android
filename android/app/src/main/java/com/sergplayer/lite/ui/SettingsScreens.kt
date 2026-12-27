@@ -361,6 +361,38 @@ object SettingsScreens {
                 }
             }
 
+            val jacredResp = CoreBridge.call("parsers.getAllSettings", JSONObject().put("moduleId", "sp.searcher.jacred"))
+            val jacredMirrors = CoreBridge.optDataObject(jacredResp).optString("mirrors", "").trim()
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_jacred_servers),
+                subtitle = activity.getString(R.string.settings_jacred_servers_desc),
+                value = jacredMirrors.ifBlank { activity.getString(R.string.common_off) },
+            ) {
+                FocusTrapDialog.showInput(
+                    activity,
+                    activity.getString(R.string.settings_jacred_servers),
+                    jacredMirrors,
+                    activity.getString(R.string.settings_jacred_servers_hint),
+                ) { v ->
+                    val cleaned = v.trim()
+                    scope.launch {
+                        CoreBridge.call(
+                            "parsers.setSetting",
+                            JSONObject()
+                                .put("moduleId", "sp.searcher.jacred")
+                                .put("key", "mirrors")
+                                .put("value", cleaned),
+                        )
+                        onSettingsChanged()
+                        box.removeAllViews()
+                        renderPlayerTab(activity, scope, box, false, onUpFromFirst, focusFirst, onSettingsChanged)
+                        focusRowAt(box, 3)
+                    }
+                }
+            }
+
             val torrUrl = s.optString("torrserveUrl", "")
             addSettingRow(
                 activity = activity,
@@ -369,7 +401,7 @@ object SettingsScreens {
                 value = torrUrl.ifBlank { activity.getString(R.string.common_off) },
             ) {
                 FocusTrapDialog.showInput(activity, activity.getString(R.string.settings_torrserve_url), torrUrl, "http://192.168.1.10:8090") { v ->
-                    savePatch(3) { put("torrserveUrl", v.trim()) }
+                    savePatch(4) { put("torrserveUrl", v.trim()) }
                 }
             }
 
@@ -381,7 +413,7 @@ object SettingsScreens {
                 value = udpxy.ifBlank { activity.getString(R.string.common_off) },
             ) {
                 FocusTrapDialog.showInput(activity, activity.getString(R.string.settings_udpxy_url), udpxy, "http://192.168.1.1:4022") { v ->
-                    savePatch(4) { put("udpxyUrl", v.trim().trimEnd('/')) }
+                    savePatch(5) { put("udpxyUrl", v.trim().trimEnd('/')) }
                 }
             }
 
@@ -394,7 +426,7 @@ object SettingsScreens {
             ) {
                 val opts = listOf(10, 15, 20, 30, 45, 60).map { FocusTrapDialog.Option(it.toString(), "$it ${activity.getString(R.string.sub_sec)}") }
                 FocusTrapDialog.showSelect(activity, activity.getString(R.string.settings_timeout), opts, timeout.toString()) { opt ->
-                    savePatch(5) { put("timeoutSec", opt.value.toLong()) }
+                    savePatch(6) { put("timeoutSec", opt.value.toLong()) }
                 }
             }
 

@@ -102,6 +102,8 @@ class MainActivity : Activity() {
     private var tileScale = 100
     private var timezoneOffset = 0
     private var navGeneration = 0
+    private var pendingParserFileCallback: ((android.net.Uri) -> Unit)? = null
+    private val REQ_PICK_PARSER_FILE = 4902
 
     private var pendingExternalItem: UiMediaItem? = null
     private var pendingExternalHash: String = ""
@@ -2812,9 +2814,53 @@ class MainActivity : Activity() {
         return true
     }
 
+    fun launchParserFilePicker(onPicked: (android.net.Uri) -> Unit) {
+        pendingParserFileCallback = onPicked
+        val mimeTypes = arrayOf(
+            "application/zip",
+            "application/x-zip-compressed",
+            "application/octet-stream",
+            "text/javascript",
+            "application/javascript",
+            "application/json",
+            "text/plain",
+        )
+        val openDoc = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(openDoc, REQ_PICK_PARSER_FILE)
+            return
+        } catch (_: Throwable) {
+        }
+        val getContent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent.createChooser(getContent, getString(R.string.sources_parser_local_file)), REQ_PICK_PARSER_FILE)
+        } catch (_: Throwable) {
+            pendingParserFileCallback = null
+            Toast.makeText(this, getString(R.string.sources_file_picker_unavailable), Toast.LENGTH_LONG).show()
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_PARSER_FILE) {
+            val cb = pendingParserFileCallback
+            pendingParserFileCallback = null
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                if (uri != null) cb?.invoke(uri)
+            }
+            return
+        }
         if (requestCode == REQ_VOICE_SEARCH) {
             if (resultCode == RESULT_OK && data != null) {
                 val spoken = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)

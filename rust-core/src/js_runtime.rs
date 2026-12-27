@@ -206,6 +206,42 @@ pub fn install_zip_parser(db: &Database, zip_bytes: &[u8]) -> Result<UserParserR
         installed_at: now_unix(),
     };
     db.upsert_user_parser(&rec, &code)?;
+    // If manifest declares autoSource, ensure a corresponding source card exists in Sources
+    if let Some(auto_src) = mv.get("autoSource").and_then(|v| v.as_object()) {
+        let src_url = auto_src
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !src_url.is_empty() {
+            let already = db
+                .list_sources()
+                .iter()
+                .any(|s| s.parser_id.as_deref() == Some(id.as_str()));
+            if !already {
+                let src_name = auto_src
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| rec.name.clone());
+                let _ = db.upsert_source(&crate::models::SourceRecord {
+                    id: format!("user:{id}"),
+                    name: src_name,
+                    url: src_url,
+                    source_type: "parser".into(),
+                    parser_id: Some(id.clone()),
+                    enabled: true,
+                    builtin: false,
+                    sort_order: 200,
+                    epg_url: None,
+                    username: None,
+                    password: None,
+                });
+            }
+        }
+    }
     Ok(rec)
 }
 
@@ -991,8 +1027,12 @@ fn install_native_hooks(
     g.set(
         "__spAtob",
         Function::new(ctx.clone(), |s: String| -> String {
+            let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let trimmed = cleaned.trim_end_matches('=');
             base64::engine::general_purpose::STANDARD
-                .decode(s.trim())
+                .decode(&cleaned)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
                 .map(|b| b.into_iter().map(|x| x as char).collect())
                 .unwrap_or_default()
         })

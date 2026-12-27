@@ -319,6 +319,36 @@ impl AppCore {
                     serde_json::to_value(rec).map_err(|e| e.to_string())
                 }
             }
+            "parsers.installLocal" => {
+                let path = str_field(&p, "path").unwrap_or("").trim().to_string();
+                let file_name = str_field(&p, "fileName").unwrap_or("parser").trim().to_string();
+                if path.is_empty() {
+                    return Err("Путь к файлу пустой".into());
+                }
+                let bytes = std::fs::read(&path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+                if file_name.to_lowercase().ends_with(".zip") || bytes.starts_with(b"PK") {
+                    let rec = install_zip_parser(&self.db, &bytes)?;
+                    self.js.invalidate();
+                    serde_json::to_value(rec).map_err(|e| e.to_string())
+                } else {
+                    let code = String::from_utf8_lossy(&bytes).into_owned();
+                    let fmt = if code.trim_start().starts_with('{') { "json" } else { "js" };
+                    let rec = UserParserRecord {
+                        id: format!("user.parser.{}", now_unix()),
+                        name: if file_name.is_empty() { "parser".into() } else { file_name },
+                        version: "1.0.0".into(),
+                        kind: if fmt == "json" { "json-parser".into() } else { "parser".into() },
+                        format: fmt.into(),
+                        manifest_json: "{}".into(),
+                        enabled: true,
+                        builtin: false,
+                        installed_at: now_unix(),
+                    };
+                    self.db.upsert_user_parser(&rec, &code)?;
+                    self.js.invalidate();
+                    serde_json::to_value(rec).map_err(|e| e.to_string())
+                }
+            }
             "parsers.delete" => {
                 let id = str_field(&p, "id").unwrap_or("");
                 self.db.delete_user_parser(id)?;
@@ -1380,6 +1410,15 @@ fn seed_builtin_sources(db: &Database) {
             })
             .ok();
         }
+    }
+    // In --full builds, preconfigure default JacRed server (jac.red) if the user hasn't set one yet
+    if db.get_module_setting("sp.searcher.jacred", "mirrors").is_none() {
+        db.set_module_setting(
+            "sp.searcher.jacred",
+            "mirrors",
+            &Value::String("https://jac.red".into()),
+        )
+        .ok();
     }
 }
 
