@@ -368,7 +368,13 @@
     <string name="feedback_empty">Enter message text</string>
     <string name="settings_about_licenses">Licenses</string>
     <string name="settings_about_licenses_desc">Open-source libraries and notices</string>
-    <string name="settings_about_licenses_body">Rust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nSeedpipe / librqbit — Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer Lite %1$s — lightweight catalog, torrent, playlist and EPG player for Android TV.</string>
+    <string name="settings_about_licenses_body">Seedpipe (https://github.com/lieranderl/seedpipe) — Apache-2.0\nlibrqbit (https://github.com/ikatson/rqbit) — Apache-2.0\nRust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer Lite %1$s — lightweight catalog, torrent, playlist and EPG player for Android TV.</string>
+    <string name="license_btn_seedpipe_notice">Seedpipe NOTICE</string>
+    <string name="license_btn_seedpipe_apache">Seedpipe LICENSE (Apache-2.0)</string>
+    <string name="license_btn_seedpipe_third_party">Seedpipe Third-Party Licenses</string>
+    <string name="license_page_prev">◀ Prev</string>
+    <string name="license_page_next">Next ▶</string>
+    <string name="license_page_info">Page %1$d / %2$d</string>
     <string name="settings_reset_all">Reset settings</string>
     <string name="settings_reset_all_desc">Restore all interface and player settings to defaults</string>
     <string name="settings_reset_confirm">Reset all application settings to their default values?</string>

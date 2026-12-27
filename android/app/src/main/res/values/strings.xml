@@ -368,7 +368,13 @@
     <string name="feedback_empty">Введите текст сообщения</string>
     <string name="settings_about_licenses">Лицензии</string>
     <string name="settings_about_licenses_desc">Используемые библиотеки с открытым исходным кодом</string>
-    <string name="settings_about_licenses_body">Rust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nSeedpipe / librqbit — Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer Lite %1$s — лёгкий плеер каталогов, торрентов, плейлистов и телепрограммы для Android TV.</string>
+    <string name="settings_about_licenses_body">Seedpipe (https://github.com/lieranderl/seedpipe) — Apache-2.0\nlibrqbit (https://github.com/ikatson/rqbit) — Apache-2.0\nRust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer Lite %1$s — лёгкий плеер каталогов, торрентов, плейлистов и телепрограммы для Android TV.</string>
+    <string name="license_btn_seedpipe_notice">Seedpipe NOTICE</string>
+    <string name="license_btn_seedpipe_apache">Seedpipe LICENSE (Apache-2.0)</string>
+    <string name="license_btn_seedpipe_third_party">Seedpipe Third-Party Licenses</string>
+    <string name="license_page_prev">◀ Назад</string>
+    <string name="license_page_next">Далее ▶</string>
+    <string name="license_page_info">Стр. %1$d / %2$d</string>
     <string name="settings_reset_all">Сбросить настройки</string>
     <string name="settings_reset_all_desc">Вернуть все параметры интерфейса и плеера по умолчанию</string>
     <string name="settings_reset_confirm">Сбросить все настройки приложения к значениям по умолчанию?</string>

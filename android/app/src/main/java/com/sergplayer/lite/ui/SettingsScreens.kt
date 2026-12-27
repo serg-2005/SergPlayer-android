@@ -916,11 +916,7 @@ object SettingsScreens {
             subtitle = activity.getString(R.string.settings_about_licenses_desc),
             value = activity.getString(R.string.settings_open_action),
         ) {
-            FocusTrapDialog.showMessage(
-                activity,
-                activity.getString(R.string.settings_about_licenses),
-                activity.getString(R.string.settings_about_licenses_body, APP_VERSION),
-            )
+            showLicensesDialog(activity, scope)
         }
 
         addSettingRow(
@@ -1396,6 +1392,169 @@ object SettingsScreens {
             btnRow.addView(closeBtn)
             body.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             firstBtn ?: publishBtn
+        }
+    }
+
+    private fun showLicensesDialog(activity: Activity, scope: CoroutineScope) {
+        val t = ThemeEngine.tokens
+        FocusTrapDialog.showCustom(
+            activity,
+            activity.getString(R.string.settings_about_licenses),
+            widthDp = 600,
+        ) { dlg, body ->
+            body.addView(TextView(activity).apply {
+                text = activity.getString(R.string.settings_about_licenses_body, APP_VERSION)
+                setTextColor(t.text2)
+                typeface = ThemeEngine.typeface()
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setLineSpacing(dp(activity, 2).toFloat(), 1f)
+                setPadding(0, 0, 0, dp(activity, 14))
+            })
+
+            val btnNotice = FocusTrapDialog.makeButton(activity, activity.getString(R.string.license_btn_seedpipe_notice), primary = true).apply {
+                setOnClickListener {
+                    showAssetLicenseViewer(activity, scope, activity.getString(R.string.license_btn_seedpipe_notice), "licenses/SEEDPIPE_NOTICE.txt")
+                }
+            }
+            val btnApache = FocusTrapDialog.makeButton(activity, activity.getString(R.string.license_btn_seedpipe_apache)).apply {
+                setOnClickListener {
+                    showAssetLicenseViewer(activity, scope, activity.getString(R.string.license_btn_seedpipe_apache), "licenses/SEEDPIPE_LICENSE.txt")
+                }
+            }
+            val btnThirdParty = FocusTrapDialog.makeButton(activity, activity.getString(R.string.license_btn_seedpipe_third_party)).apply {
+                setOnClickListener {
+                    showAssetLicenseViewer(activity, scope, activity.getString(R.string.license_btn_seedpipe_third_party), "licenses/SEEDPIPE_THIRD_PARTY_LICENSES.txt")
+                }
+            }
+            val btnClose = FocusTrapDialog.makeButton(activity, activity.getString(R.string.common_close)).apply {
+                gravity = Gravity.CENTER
+                setOnClickListener { dlg.dismiss() }
+            }
+
+            for (b in listOf(btnNotice, btnApache, btnThirdParty)) {
+                body.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(activity, 8)
+                })
+            }
+            body.addView(btnClose, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(activity, 4)
+            })
+            btnNotice
+        }
+    }
+
+    private fun showAssetLicenseViewer(
+        activity: Activity,
+        scope: CoroutineScope,
+        title: String,
+        assetPath: String,
+    ) {
+        val t = ThemeEngine.tokens
+        scope.launch {
+            val pages = withContext(Dispatchers.IO) {
+                val raw = try {
+                    activity.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } catch (e: Throwable) {
+                    "Failed to load $assetPath: ${e.message}"
+                }
+                val chunkSize = 12_000
+                if (raw.length <= chunkSize) {
+                    listOf(raw)
+                } else {
+                    val out = mutableListOf<String>()
+                    var start = 0
+                    while (start < raw.length) {
+                        var end = (start + chunkSize).coerceAtMost(raw.length)
+                        if (end < raw.length) {
+                            val nl = raw.lastIndexOf('\n', end)
+                            if (nl > start + 2000) end = nl + 1
+                        }
+                        out.add(raw.substring(start, end))
+                        start = end
+                    }
+                    out
+                }
+            }
+            if (activity.isFinishing) return@launch
+
+            var pageIdx = 0
+            FocusTrapDialog.showCustom(activity, title, widthDp = 660) { dlg, body ->
+                val textTv = TextView(activity).apply {
+                    text = pages[0]
+                    setTextColor(t.text2)
+                    typeface = android.graphics.Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setLineSpacing(dp(activity, 2).toFloat(), 1f)
+                }
+                val scroll = android.widget.ScrollView(activity).apply {
+                    isVerticalScrollBarEnabled = true
+                    isFocusable = false
+                    background = ThemeEngine.panelDrawable(activity, elevated = false)
+                    setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+                    addView(textTv)
+                }
+                val maxTextH = (activity.resources.displayMetrics.heightPixels * 0.46f).toInt().coerceAtLeast(dp(activity, 220))
+                body.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxTextH).apply {
+                    bottomMargin = dp(activity, 10)
+                })
+
+                val navRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val pageInfoTv = TextView(activity).apply {
+                    setTextColor(t.text)
+                    typeface = ThemeEngine.typeface(bold = true)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.CENTER
+                }
+                lateinit var btnPrev: android.widget.Button
+                lateinit var btnNext: android.widget.Button
+                fun renderPage() {
+                    textTv.text = pages[pageIdx]
+                    scroll.scrollTo(0, 0)
+                    pageInfoTv.text = activity.getString(R.string.license_page_info, pageIdx + 1, pages.size)
+                    btnPrev.isEnabled = pageIdx > 0
+                    btnPrev.alpha = if (pageIdx > 0) 1f else 0.45f
+                    btnNext.isEnabled = pageIdx < pages.lastIndex
+                    btnNext.alpha = if (pageIdx < pages.lastIndex) 1f else 0.45f
+                }
+
+                btnPrev = FocusTrapDialog.makeButton(activity, activity.getString(R.string.license_page_prev)).apply {
+                    gravity = Gravity.CENTER
+                    setOnClickListener {
+                        if (pageIdx > 0) {
+                            pageIdx--
+                            renderPage()
+                        }
+                    }
+                }
+                btnNext = FocusTrapDialog.makeButton(activity, activity.getString(R.string.license_page_next)).apply {
+                    gravity = Gravity.CENTER
+                    setOnClickListener {
+                        if (pageIdx < pages.lastIndex) {
+                            pageIdx++
+                            renderPage()
+                        }
+                    }
+                }
+                val btnClose = FocusTrapDialog.makeButton(activity, activity.getString(R.string.common_close), primary = true).apply {
+                    gravity = Gravity.CENTER
+                    setOnClickListener { dlg.dismiss() }
+                }
+
+                if (pages.size > 1) {
+                    navRow.addView(btnPrev, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(activity, 8) })
+                    navRow.addView(pageInfoTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    navRow.addView(btnNext, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(activity, 8); marginEnd = dp(activity, 12) })
+                } else {
+                    navRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                }
+                navRow.addView(btnClose, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                body.addView(navRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                renderPage()
+                btnClose
+            }
         }
     }
 
