@@ -1008,16 +1008,27 @@ class PlayerActivity : Activity() {
         val extractorsFactory = AviAc3SafeExtractorsFactory(baseExtractors)
 
         val dsFactory = OkHttpDataSource.Factory(okHttpClient)
+        var customUa: String? = null
         try {
             val hObj = JSONObject(headersJson)
             val map = mutableMapOf<String, String>()
             val it = hObj.keys()
             while (it.hasNext()) {
                 val k = it.next(); val v = hObj.optString(k, "")
-                if (v.isNotEmpty()) map[k] = v
+                if (v.isNotEmpty()) {
+                    if (k.equals("User-Agent", ignoreCase = true)) {
+                        customUa = v
+                    } else {
+                        map[k] = v
+                    }
+                }
             }
             if (map.isNotEmpty()) dsFactory.setDefaultRequestProperties(map)
         } catch (_: Throwable) {}
+        // Match Chrome UA used by balancers (VK/OK CDNVideoHub signs HLS links to `srcAg=CHROME` and rejects okhttp/ExoPlayer UA with HTTP 400)
+        dsFactory.setUserAgent(
+            customUa ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
 
         val exo = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)

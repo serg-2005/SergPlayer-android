@@ -149,8 +149,10 @@ impl NetClient {
             self.mirrors.expand_candidates(raw_url)
         };
         let edge_cfg = self.edge.get_config();
-        let force_edge_policy = opts.force_edge || mirror_edge_policy == "force_on";
+        let raw_force_edge = opts.force_edge || mirror_edge_policy == "force_on";
         let disable_edge_policy = mirror_edge_policy == "force_off" && !opts.force_edge;
+        let primary_target = candidates.first().map(|s| s.as_str()).unwrap_or(raw_url);
+        let force_edge_policy = raw_force_edge && self.edge.is_candidate_url(primary_target, true);
         let default_timeout_ms = self.timeout_sec.lock().map(|t| *t * 1000).unwrap_or(20_000);
         let timeout_ms = opts.timeout_ms.unwrap_or(default_timeout_ms).clamp(2000, 90_000);
         let max_bytes = opts.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
@@ -244,8 +246,10 @@ impl NetClient {
         };
 
         let edge_cfg = self.edge.get_config();
-        let force_edge_policy = opts.force_edge || mirror_edge_policy == "force_on";
+        let raw_force_edge = opts.force_edge || mirror_edge_policy == "force_on";
         let disable_edge_policy = mirror_edge_policy == "force_off" && !opts.force_edge;
+        let primary_target = candidates.first().map(|s| s.as_str()).unwrap_or(raw_url);
+        let force_edge_policy = raw_force_edge && self.edge.is_candidate_url(primary_target, true);
         let default_timeout_ms = self.timeout_sec.lock().map(|t| *t * 1000).unwrap_or(20_000);
         let timeout_ms = opts.timeout_ms.unwrap_or(default_timeout_ms).clamp(2000, 90_000);
         let max_bytes = opts.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);

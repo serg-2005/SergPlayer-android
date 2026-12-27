@@ -40,7 +40,7 @@ const STATIC_ALLOWED_HOSTS: &[&str] = &[
     "jacred.xyz",
     "kurolesya.link",
     "liftw.ws",
-    "cdnvideohub.com",
+    // CDNVideoHub signs vkuser.net / okcdn.ru hlsUrl to the caller IP (`srcIp`); must stay direct from device.
     "apivb.com",
     "kodik-api.com",
     "kodikplayer.com",
@@ -258,6 +258,10 @@ impl EdgeProxyManager {
         }
         let host = parsed.host_str().unwrap_or("").to_lowercase();
         if Self::is_private_host(&host) {
+            return false;
+        }
+        // CDNVideoHub signs vkuser.net/okcdn.ru HLS URLs to caller IP (`srcIp`); remote Edge breaks playback with HTTP 400.
+        if host == "cdnvideohub.com" || host.ends_with(".cdnvideohub.com") {
             return false;
         }
         for gw in &cfg.gateways {
