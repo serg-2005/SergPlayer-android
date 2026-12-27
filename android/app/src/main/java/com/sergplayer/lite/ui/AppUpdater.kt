@@ -81,14 +81,14 @@ object AppUpdater {
 
     fun currentVersionName(ctx: Context): String = try {
         val raw = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty()
-        raw.ifBlank { "5.0.0-lite" }
+        raw.ifBlank { "1.0.0" }
     } catch (_: Throwable) {
-        "5.0.0-lite"
+        "1.0.0"
     }
 
     fun currentNumericVersion(ctx: Context): String {
         val raw = currentVersionName(ctx)
-        return Regex("""\d+(?:\.\d+)+""").find(raw)?.value ?: "5.0.0"
+        return Regex("""\d+(?:\.\d+)+""").find(raw)?.value ?: "1.0.0"
     }
 
     fun checkOnStartup(activity: Activity, scope: CoroutineScope) {
@@ -178,7 +178,7 @@ object AppUpdater {
         val req = Request.Builder()
             .url(GITHUB_RELEASES_API)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "sergPlayer-lite/$curVer")
+            .header("User-Agent", "sergPlayer/$curVer")
             .build()
         httpClient.newCall(req).execute().use { resp ->
             if (resp.code == 404) return@runCatching null

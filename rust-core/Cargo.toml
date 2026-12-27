@@ -1,6 +1,6 @@
 [package]
 name = "sergcore"
-version = "5.0.8"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 

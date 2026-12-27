@@ -85,7 +85,7 @@ function applyVersion(newVer) {
 
   let gradleRaw = fs.readFileSync(GRADLE_FILE, 'utf8');
   gradleRaw = gradleRaw.replace(/(versionCode\s*=\s*)\d+/, `$1${nextCode}`);
-  gradleRaw = gradleRaw.replace(/(versionName\s*=\s*")[^"]+(")/, `$1${newVer}-lite$2`);
+  gradleRaw = gradleRaw.replace(/(versionName\s*=\s*")[^"]+(")/, `$1${newVer}$2`);
   fs.writeFileSync(GRADLE_FILE, gradleRaw, 'utf8');
 
   let cargoRaw = fs.readFileSync(CARGO_FILE, 'utf8');
@@ -103,7 +103,7 @@ async function promptInteractiveOptions() {
   try {
     console.log('');
     console.log('==================================================================');
-    console.log(`  Публикация релиза sergPlayer Lite  |  Текущая версия: ${curVer}`);
+    console.log(`  Публикация релиза sergPlayer  |  Текущая версия: ${curVer}`);
     console.log(`  Репозиторий: https://github.com/${REPO}`);
     console.log('==================================================================');
     console.log('');
@@ -310,7 +310,7 @@ async function main() {
     }
     const buf = fs.readFileSync(fullPath);
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-    const releaseName = `sergPlayer-lite-${version}-${item.abi}.apk`;
+    const releaseName = `sergPlayer-${version}-${item.abi}.apk`;
     assetsToUpload.push({
       name: releaseName,
       buf,
@@ -340,8 +340,8 @@ async function main() {
     release = await ghApi('POST', `${apiBase}/releases`, token, {
       tag_name: tag,
       target_commitish: 'main',
-      name: `sergPlayer Lite ${tag}`,
-      body: opts.notes || `sergPlayer Lite ${tag} (full Android TV build)`,
+      name: `sergPlayer ${tag}`,
+      body: opts.notes || `sergPlayer ${tag} (Android / Android TV)`,
       draft: false,
       prerelease: false,
       generate_release_notes: !opts.notes,

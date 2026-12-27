@@ -20,6 +20,9 @@ third_party/seedpipe/target/
 # Signing keys, secrets, IDE & logs
 *.keystore
 *.jks
+*.p12
+keystore.properties
+android/keystore.properties
 .env
 .env.*
 *.log

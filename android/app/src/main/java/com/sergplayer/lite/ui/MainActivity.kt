@@ -382,8 +382,8 @@ class MainActivity : Activity() {
         val raw = runCatching {
             @Suppress("DEPRECATION")
             packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
-        }.getOrDefault("5.0.0")
-        return Regex("""\d+(?:\.\d+)+""").find(raw)?.value ?: "5.0.0"
+        }.getOrDefault("1.0.0")
+        return Regex("""\d+(?:\.\d+)+""").find(raw)?.value ?: "1.0.0"
     }
 
     private fun buildShell() {

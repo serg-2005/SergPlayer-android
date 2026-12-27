@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">sergPlayer Lite</string>
+    <string name="app_name">sergPlayer</string>
     <string name="nav_home">Home</string>
     <string name="nav_catalogs">Catalogs</string>
     <string name="nav_search">Search</string>
@@ -125,7 +125,7 @@
     <string name="player_select_file">Select file</string>
     <string name="player_decoder_hw">Hardware</string>
     <string name="player_decoder_sw">FFmpeg (SW)</string>
-    <string name="service_notif_title">sergPlayer Lite · Seedpipe</string>
+    <string name="service_notif_title">sergPlayer · Seedpipe</string>
     <string name="service_notif_text">Local torrent stream is active</string>
 
     <!-- WebOS Topbar & Rail -->
@@ -357,7 +357,7 @@
     <string name="settings_hours_fmt">%1$s h</string>
     <string name="settings_tab_about">About</string>
     <string name="settings_about_version">Version</string>
-    <string name="settings_about_version_desc">sergPlayer Lite build for Android TV</string>
+    <string name="settings_about_version_desc">sergPlayer build for Android TV</string>
     <string name="settings_about_diag_desc">Memory, engine state, cache and history cleanup</string>
     <string name="settings_about_feedback">Feedback</string>
     <string name="settings_about_feedback_desc">Questions, bug reports and feedback on Telegram</string>
@@ -374,7 +374,7 @@
     <string name="feedback_empty">Enter message text</string>
     <string name="settings_about_licenses">Licenses</string>
     <string name="settings_about_licenses_desc">Open-source libraries and notices</string>
-    <string name="settings_about_licenses_body">Seedpipe (https://github.com/lieranderl/seedpipe) — Apache-2.0\nlibrqbit (https://github.com/ikatson/rqbit) — Apache-2.0\nRust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer Lite %1$s — lightweight catalog, torrent, playlist and EPG player for Android TV.</string>
+    <string name="settings_about_licenses_body">Seedpipe (https://github.com/lieranderl/seedpipe) — Apache-2.0\nlibrqbit (https://github.com/ikatson/rqbit) — Apache-2.0\nRust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer %1$s — lightweight catalog, torrent, playlist and EPG player for Android TV.</string>
     <string name="license_btn_seedpipe_notice">Seedpipe NOTICE</string>
     <string name="license_btn_seedpipe_apache">Seedpipe LICENSE (Apache-2.0)</string>
     <string name="license_btn_seedpipe_third_party">Seedpipe Third-Party Licenses</string>
@@ -431,7 +431,7 @@
     <string name="update_downloading_bytes">Downloaded %1$s…</string>
     <string name="update_uptodate">You have the latest version (%1$s)</string>
     <string name="update_error">Update check or download failed: %1$s</string>
-    <string name="update_install_perm_hint">Allow app installs from sergPlayer Lite, then press Back</string>
+    <string name="update_install_perm_hint">Allow app installs from sergPlayer, then press Back</string>
     <string name="tv_channels_title">Android TV Home Channels</string>
     <string name="tv_channels_desc">Publish showcase rows to the Android TV home screen</string>
     <string name="tv_channels_count">Selected: %1$d</string>

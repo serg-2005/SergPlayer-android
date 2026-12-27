@@ -24,7 +24,7 @@ function setVersion(ver) {
 
   let gradle = fs.readFileSync(GRADLE_FILE, 'utf8');
   gradle = gradle.replace(/(versionCode\s*=\s*)\d+/, `$1${code}`);
-  gradle = gradle.replace(/(versionName\s*=\s*")[^"]+(")/, `$1${ver}-lite$2`);
+  gradle = gradle.replace(/(versionName\s*=\s*")[^"]+(")/, `$1${ver}$2`);
   fs.writeFileSync(GRADLE_FILE, gradle, 'utf8');
 
   let cargo = fs.readFileSync(CARGO_FILE, 'utf8');

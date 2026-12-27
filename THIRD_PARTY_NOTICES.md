@@ -1,6 +1,6 @@
 # Third-Party Notices & Licenses
 
-`sergPlayer Lite` incorporates the following open-source projects:
+`sergPlayer` incorporates the following open-source projects:
 
 - **Seedpipe** (`v1.5.2`) — [https://github.com/lieranderl/seedpipe](https://github.com/lieranderl/seedpipe) — Apache License 2.0
   - `LICENSE`: [SEEDPIPE_LICENSE.txt](android/app/src/main/assets/licenses/SEEDPIPE_LICENSE.txt)

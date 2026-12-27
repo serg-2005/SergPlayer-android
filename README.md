@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="android/app/src/main/res/mipmap-xhdpi/ic_banner.png" alt="sergPlayer Lite for Android" width="320" />
+  <img src="android/app/src/main/res/mipmap-xhdpi/ic_banner.png" alt="sergPlayer for Android" width="320" />
 </p>
 
-<h1 align="center">sergPlayer Lite (Android / Android TV)</h1>
+<h1 align="center">sergPlayer (Android / Android TV)</h1>
 
 <p align="center">
   <a href="#русский">Русский</a> · <a href="#english">English</a>
@@ -14,7 +14,7 @@
 
 ### Описание проекта
 
-**sergPlayer Lite** — оптимизированный медиаплеер и медиапортал для Android TV и ТВ-приставок. Приложение построено на гибридной архитектуре: нативный интерфейс Android Views (без WebView и тяжёлых фреймворков) в сочетании с высокопроизводительным ядром на **Rust** (`libsergcore.so`), обеспечивающим минимальное потребление оперативной памяти и стабильную работу на устройствах с ограниченными ресурсами.
+**sergPlayer** — оптимизированный медиаплеер и медиапортал для Android TV и ТВ-приставок. Приложение построено на гибридной архитектуре: нативный интерфейс Android Views (без WebView и тяжёлых фреймворков) в сочетании с высокопроизводительным ядром на **Rust** (`libsergcore.so`), обеспечивающим минимальное потребление оперативной памяти и стабильную работу на устройствах с ограниченными ресурсами.
 [Версия для WebOS](https://github.com/serg-2005/sergPlayer)
 
 ### Системные требования
@@ -56,7 +56,7 @@
 
 ### Overview
 
-**sergPlayer Lite** is a lightweight media player and media portal for Android TV and TV boxes. It combines a native Android Views UI (no WebView overhead) with a high-performance **Rust** core (`libsergcore.so`), designed for low RAM consumption and smooth operation even on entry-level 1 GB RAM devices.
+**sergPlayer** is a lightweight media player and media portal for Android TV and TV boxes. It combines a native Android Views UI (no WebView overhead) with a high-performance **Rust** core (`libsergcore.so`), designed for low RAM consumption and smooth operation even on entry-level 1 GB RAM devices.
 [WebOS version](https://github.com/serg-2005/sergPlayer)
 
 ### System Requirements

@@ -42,7 +42,7 @@ import java.net.URL
  */
 object SettingsScreens {
 
-    private const val APP_VERSION = "5.0.0-lite"
+    private const val APP_VERSION = "1.0.0"
 
     private data class CatDef(val id: String, val labelRes: Int, val descRes: Int, val iconRes: Int)
 
@@ -885,7 +885,7 @@ object SettingsScreens {
             FocusTrapDialog.showMessage(
                 activity,
                 activity.getString(R.string.settings_about_version),
-                "sergPlayer Lite $curVer\nAndroid ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\nABI: $abis",
+                "sergPlayer $curVer\nAndroid ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\nABI: $abis",
             )
         }
 
@@ -1209,7 +1209,7 @@ object SettingsScreens {
         val availMb = mi.availMem / (1024 * 1024)
         val dm = activity.resources.displayMetrics
         return buildString {
-            appendLine("sergPlayer Lite v${d.optString("version", APP_VERSION)}")
+            appendLine("sergPlayer v${AppUpdater.currentVersionName(activity)}")
             appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MODEL}")
             appendLine("ABI: ${Build.SUPPORTED_ABIS.joinToString()} · UI: ${dm.widthPixels}×${dm.heightPixels} (${UiScaleHelper.getUiScale(activity)}%)")
             appendLine()
@@ -1246,7 +1246,7 @@ object SettingsScreens {
 
             val payload = JSONObject()
                 .put("kind", "diagnostic")
-                .put("appVersion", d.optString("version", APP_VERSION))
+                .put("appVersion", AppUpdater.currentVersionName(activity))
                 .put(
                     "platform",
                     JSONObject()
@@ -1435,7 +1435,7 @@ object SettingsScreens {
             widthDp = 600,
         ) { dlg, body ->
             body.addView(TextView(activity).apply {
-                text = activity.getString(R.string.settings_about_licenses_body, APP_VERSION)
+                text = activity.getString(R.string.settings_about_licenses_body, AppUpdater.currentVersionName(activity))
                 setTextColor(t.text2)
                 typeface = ThemeEngine.typeface()
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)

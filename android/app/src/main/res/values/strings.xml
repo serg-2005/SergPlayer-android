@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">sergPlayer Lite</string>
+    <string name="app_name">sergPlayer</string>
     <string name="nav_home">Главная</string>
     <string name="nav_catalogs">Каталоги</string>
     <string name="nav_search">Поиск</string>
@@ -125,7 +125,7 @@
     <string name="player_select_file">Выберите файл</string>
     <string name="player_decoder_hw">Аппаратный</string>
     <string name="player_decoder_sw">FFmpeg (прогр.)</string>
-    <string name="service_notif_title">sergPlayer Lite · Seedpipe</string>
+    <string name="service_notif_title">sergPlayer · Seedpipe</string>
     <string name="service_notif_text">Локальный торрент-поток активен</string>
 
     <!-- WebOS Topbar & Rail -->
@@ -357,7 +357,7 @@
     <string name="settings_hours_fmt">%1$s ч</string>
     <string name="settings_tab_about">О программе</string>
     <string name="settings_about_version">Версия</string>
-    <string name="settings_about_version_desc">Сборка sergPlayer Lite для Android TV</string>
+    <string name="settings_about_version_desc">Сборка sergPlayer для Android TV</string>
     <string name="settings_about_diag_desc">Память, состояние движка, очистка кэша и истории</string>
     <string name="settings_about_feedback">Обратная связь</string>
     <string name="settings_about_feedback_desc">Вопросы, отчёты об ошибках и предложения в Telegram</string>
@@ -374,7 +374,7 @@
     <string name="feedback_empty">Введите текст сообщения</string>
     <string name="settings_about_licenses">Лицензии</string>
     <string name="settings_about_licenses_desc">Используемые библиотеки с открытым исходным кодом</string>
-    <string name="settings_about_licenses_body">Seedpipe (https://github.com/lieranderl/seedpipe) — Apache-2.0\nlibrqbit (https://github.com/ikatson/rqbit) — Apache-2.0\nRust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer Lite %1$s — лёгкий плеер каталогов, торрентов, плейлистов и телепрограммы для Android TV.</string>
+    <string name="settings_about_licenses_body">Seedpipe (https://github.com/lieranderl/seedpipe) — Apache-2.0\nlibrqbit (https://github.com/ikatson/rqbit) — Apache-2.0\nRust / Tokio / Reqwest / Rusqlite — MIT / Apache-2.0\nQuickJS (rquickjs) — MIT\nAndroidX Media3 ExoPlayer — Apache-2.0\nNextLib FFmpeg Media3 Extension — GPL-3.0 / LGPL\nLucide Icons — ISC\n\nsergPlayer %1$s — лёгкий плеер каталогов, торрентов, плейлистов и телепрограммы для Android TV.</string>
     <string name="license_btn_seedpipe_notice">Seedpipe NOTICE</string>
     <string name="license_btn_seedpipe_apache">Seedpipe LICENSE (Apache-2.0)</string>
     <string name="license_btn_seedpipe_third_party">Seedpipe Third-Party Licenses</string>
@@ -431,7 +431,7 @@
     <string name="update_downloading_bytes">Загружено %1$s…</string>
     <string name="update_uptodate">Установлена последняя версия (%1$s)</string>
     <string name="update_error">Не удалось проверить или загрузить обновление: %1$s</string>
-    <string name="update_install_perm_hint">Разрешите установку из этого источника для sergPlayer Lite, затем вернитесь назад</string>
+    <string name="update_install_perm_hint">Разрешите установку из этого источника для sergPlayer, затем вернитесь назад</string>
     <string name="tv_channels_title">Каналы главного экрана Android TV</string>
     <string name="tv_channels_desc">Публикация рядов витрины на главном экране телевизора</string>
     <string name="tv_channels_count">Выбрано: %1$d</string>
