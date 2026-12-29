@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -215,7 +216,7 @@ object AppUpdater {
                 version = ver,
                 currentVersion = curVer,
                 hasUpdate = compareSemver(ver, curVer) > 0,
-                notes = obj.optString("body").trim().take(2500),
+                notes = obj.optString("body").trim().take(8000),
                 apkName = apkName,
                 apkUrl = apkUrl,
                 apkSizeBytes = picked.optLong("size", 0L),
@@ -297,10 +298,12 @@ object AppUpdater {
         val sizeText = if (info.apkSizeBytes > 0L) formatSize(info.apkSizeBytes) else info.apkName
 
         updateDialogShowing = true
+        var notesScrollRef: ScrollView? = null
+        val actionButtons = mutableListOf<View>()
         val dialog = FocusTrapDialog.showCustom(
             activity,
             activity.getString(R.string.update_available_title, info.version),
-            widthDp = 540,
+            widthDp = 580,
         ) { dlg, body ->
             body.addView(TextView(activity).apply {
                 text = activity.getString(R.string.update_available_versions, info.currentVersion, info.version, sizeText)
@@ -311,25 +314,50 @@ object AppUpdater {
             })
 
             if (info.notes.isNotBlank()) {
+                val screenH = activity.resources.displayMetrics.heightPixels
+                val notesHeight = dp(240).coerceAtMost((screenH * 0.42f).toInt().coerceAtLeast(dp(150)))
                 val notesScroll = ScrollView(activity).apply {
                     isVerticalScrollBarEnabled = true
+                    isScrollbarFadingEnabled = false
                     isFocusable = false
                     background = ThemeEngine.panelDrawable(activity, elevated = false)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
                 }
-                notesScroll.addView(TextView(activity).apply {
+                val notesTv = TextView(activity).apply {
                     text = info.notes
                     setTextColor(t.text2)
                     typeface = ThemeEngine.typeface()
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     setLineSpacing(dp(2).toFloat(), 1f)
-                })
+                }
+                notesScroll.addView(notesTv)
+                notesScrollRef = notesScroll
                 body.addView(
                     notesScroll,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150)).apply {
-                        bottomMargin = dp(14)
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, notesHeight).apply {
+                        bottomMargin = dp(4)
                     },
                 )
+                val scrollHintTv = TextView(activity).apply {
+                    text = activity.getString(R.string.update_scroll_hint)
+                    setTextColor(t.text3)
+                    typeface = ThemeEngine.typeface()
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    gravity = Gravity.END
+                    visibility = View.GONE
+                }
+                body.addView(
+                    scrollHintTv,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(10)
+                    },
+                )
+                notesScroll.post {
+                    val contentH = notesTv.height + notesScroll.paddingTop + notesScroll.paddingBottom
+                    if (contentH > notesScroll.height + dp(4)) {
+                        scrollHintTv.visibility = View.VISIBLE
+                    }
+                }
             }
 
             val btnRow = LinearLayout(activity).apply {
@@ -359,11 +387,55 @@ object AppUpdater {
                 }
             }
 
+            actionButtons.addAll(listOf(btnInstall, btnLater, btnSkip))
             btnRow.addView(btnInstall, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
             btnRow.addView(btnLater, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
             btnRow.addView(btnSkip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             body.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             btnInstall
+        }
+
+        // Scroll release notes smoothly with remote UP/DOWN/Page keys while keeping D-pad focus trapped on buttons
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_PAGE_UP,
+                KeyEvent.KEYCODE_PAGE_DOWN,
+                KeyEvent.KEYCODE_CHANNEL_UP,
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    val sv = notesScrollRef
+                    if (sv != null) {
+                        val step = when (keyCode) {
+                            KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_CHANNEL_UP -> -(sv.height * 3 / 4).coerceAtLeast(dp(100))
+                            KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> (sv.height * 3 / 4).coerceAtLeast(dp(100))
+                            KeyEvent.KEYCODE_DPAD_UP -> -dp(72)
+                            else -> dp(72)
+                        }
+                        sv.smoothScrollBy(0, step)
+                    }
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (actionButtons.isNotEmpty()) {
+                        val cur = dialog.currentFocus
+                        val idx = actionButtons.indexOf(cur)
+                        val next = if (idx < 0) {
+                            0
+                        } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                            (idx + 1).coerceAtMost(actionButtons.lastIndex)
+                        } else {
+                            (idx - 1).coerceAtLeast(0)
+                        }
+                        val target = actionButtons[next]
+                        if (target.isInTouchMode) target.requestFocusFromTouch() else target.requestFocus()
+                    }
+                    true
+                }
+                else -> false
+            }
         }
         dialog.setOnDismissListener { updateDialogShowing = false }
     }

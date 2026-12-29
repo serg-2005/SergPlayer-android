@@ -439,6 +439,7 @@
     <string name="update_checking">Проверка обновлений…</string>
     <string name="update_available_title">Доступно обновление %1$s</string>
     <string name="update_available_versions">Установлена: %1$s  →  Новая: %2$s (%3$s)</string>
+    <string name="update_scroll_hint">▲/▼ — прокрутить описание</string>
     <string name="update_download_install">Скачать и установить</string>
     <string name="update_later">Позже</string>
     <string name="update_skip">Пропустить</string>

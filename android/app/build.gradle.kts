@@ -29,8 +29,8 @@ android {
         applicationId = "com.sergplayer.android"
         minSdk = 21
         targetSdk = 35
-        versionCode = 10100
-        versionName = "1.1.0"
+        versionCode = 10101
+        versionName = "1.1.1"
         multiDexEnabled = true
     }
 

@@ -439,6 +439,7 @@
     <string name="update_checking">Checking for updates…</string>
     <string name="update_available_title">Update %1$s available</string>
     <string name="update_available_versions">Installed: %1$s  →  New: %2$s (%3$s)</string>
+    <string name="update_scroll_hint">▲/▼ — scroll notes</string>
     <string name="update_download_install">Download &amp; install</string>
     <string name="update_later">Later</string>
     <string name="update_skip">Skip</string>
