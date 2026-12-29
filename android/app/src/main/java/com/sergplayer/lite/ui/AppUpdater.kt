@@ -32,6 +32,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -68,6 +69,7 @@ object AppUpdater {
         val apkUrl: String,
         val apkSizeBytes: Long,
         val htmlUrl: String,
+        val expectedSha256: String = "",
     )
 
     private val httpClient by lazy {
@@ -75,8 +77,20 @@ object AppUpdater {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .build()
+    }
+
+    private fun isTrustedGithubHttpsUrl(rawUrl: String): Boolean {
+        val uri = try { Uri.parse(rawUrl) } catch (_: Throwable) { return false }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase(Locale.US).orEmpty()
+        return host == "github.com" ||
+            host == "api.github.com" ||
+            host == "objects.githubusercontent.com" ||
+            host == "release-assets.githubusercontent.com" ||
+            host == "github-releases.githubusercontent.com" ||
+            host.endsWith(".githubusercontent.com")
     }
 
     fun currentVersionName(ctx: Context): String = try {
@@ -193,18 +207,51 @@ object AppUpdater {
             val assets = obj.optJSONArray("assets") ?: JSONArray()
             val picked = pickBestApkAsset(assets) ?: return@runCatching null
             val apkUrl = picked.optString("browser_download_url").trim()
-            if (apkUrl.isEmpty()) return@runCatching null
+            if (apkUrl.isEmpty() || !isTrustedGithubHttpsUrl(apkUrl)) return@runCatching null
+            val apkName = picked.optString("name", "update.apk")
+            val expectedSha256 = fetchExpectedSha256(assets, apkName, curVer)
 
             UpdateInfo(
                 version = ver,
                 currentVersion = curVer,
                 hasUpdate = compareSemver(ver, curVer) > 0,
                 notes = obj.optString("body").trim().take(2500),
-                apkName = picked.optString("name", "update.apk"),
+                apkName = apkName,
                 apkUrl = apkUrl,
                 apkSizeBytes = picked.optLong("size", 0L),
                 htmlUrl = obj.optString("html_url"),
+                expectedSha256 = expectedSha256,
             )
+        }
+    }
+
+    private fun fetchExpectedSha256(assets: JSONArray, apkName: String, curVer: String): String {
+        var checksumsUrl = ""
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            if (a.optString("name").equals("release-checksums.json", ignoreCase = true)) {
+                checksumsUrl = a.optString("browser_download_url").trim()
+                break
+            }
+        }
+        if (checksumsUrl.isEmpty() || !isTrustedGithubHttpsUrl(checksumsUrl)) return ""
+        return try {
+            val req = Request.Builder()
+                .url(checksumsUrl)
+                .header("User-Agent", "sergPlayer/$curVer")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return ""
+                val text = resp.body?.string().orEmpty()
+                if (text.isBlank()) return ""
+                val root = JSONObject(text)
+                val files = root.optJSONObject("files") ?: return ""
+                val entry = files.optJSONObject(apkName)
+                val sha = entry?.optString("sha256").orEmpty().trim().lowercase(Locale.US)
+                if (Regex("^[0-9a-f]{64}$").matches(sha)) sha else ""
+            }
+        } catch (_: Throwable) {
+            ""
         }
     }
 
@@ -214,7 +261,7 @@ object AppUpdater {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name", "")
             val url = a.optString("browser_download_url", "")
-            if (name.endsWith(".apk", ignoreCase = true) && url.startsWith("http", ignoreCase = true)) {
+            if (name.endsWith(".apk", ignoreCase = true) && isTrustedGithubHttpsUrl(url)) {
                 apkAssets.add(a)
             }
         }
@@ -375,12 +422,20 @@ object AppUpdater {
                     val tmp = File(dir, "sergPlayer-update.apk.part")
                     if (tmp.exists()) tmp.delete()
 
+                    if (!isTrustedGithubHttpsUrl(info.apkUrl)) {
+                        error("Untrusted update URL")
+                    }
+                    if (info.expectedSha256.isEmpty()) {
+                        error("Missing SHA-256 checksum in release-checksums.json")
+                    }
                     val req = Request.Builder()
                         .url(info.apkUrl)
-                        .header("User-Agent", "sergPlayer-lite/${info.currentVersion}")
+                        .header("User-Agent", "sergPlayer/${info.currentVersion}")
                         .build()
+                    val sha256Digest = MessageDigest.getInstance("SHA-256")
                     httpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        if (!resp.request.url.isHttps) error("Insecure redirect blocked")
                         val body = resp.body ?: error("Empty response body")
                         val total = body.contentLength().takeIf { it > 0L } ?: info.apkSizeBytes
                         var downloaded = 0L
@@ -393,6 +448,7 @@ object AppUpdater {
                                     val n = input.read(buf)
                                     if (n < 0) break
                                     out.write(buf, 0, n)
+                                    sha256Digest.update(buf, 0, n)
                                     downloaded += n
                                     val now = System.currentTimeMillis()
                                     if (now - lastUiMs >= 150L || (total > 0L && downloaded >= total)) {
@@ -422,6 +478,11 @@ object AppUpdater {
                                 }
                             }
                         }
+                    }
+                    val actualSha = sha256Digest.digest().joinToString("") { "%02x".format(it) }
+                    if (!actualSha.equals(info.expectedSha256, ignoreCase = true)) {
+                        tmp.delete()
+                        error("APK SHA-256 checksum mismatch")
                     }
                     if (target.exists()) target.delete()
                     if (!tmp.renameTo(target)) {

@@ -13,12 +13,40 @@ use base64::Engine as _;
 use ring::digest;
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::rc::Rc;
-use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use url::Url;
+
+const MAX_ZIP_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_ZIP_CODE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub fn validate_user_parser_id(id: &str) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.len() < 2 || trimmed.len() > 64 {
+        return Err("Invalid parser id length (must be 2..64 chars)".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Invalid parser id characters".into());
+    }
+    if BUILTIN_MODULES.iter().any(|m| m.id == trimmed) {
+        return Err(format!("Cannot override built-in module '{trimmed}'"));
+    }
+    // Block reserved `sp.*` namespace for user-installed parsers (prevent spoofing built-in
+    // privileged modules like sp.torrserve / sp.searcher.jackett / sp.searcher.jacred).
+    // Only allow the official optional add-on `sp.parser.nnmclub` (which has zero LAN privileges).
+    if trimmed.starts_with("sp.") && trimmed != "sp.parser.nnmclub" {
+        return Err(format!("Reserved parser id prefix 'sp.*' is forbidden: '{trimmed}'"));
+    }
+    Ok(())
+}
 
 pub struct BuiltinModule {
     pub dir: &'static str,
@@ -157,11 +185,16 @@ pub fn install_zip_parser(db: &Database, zip_bytes: &[u8]) -> Result<UserParserR
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("zip open: {e}"))?;
     let mut manifest_raw = String::new();
     {
-        let mut f = archive
+        let f = archive
             .by_name("manifest.json")
             .map_err(|_| "manifest.json not found in zip".to_string())?;
-        f.read_to_string(&mut manifest_raw)
+        let mut limited = f.take(MAX_ZIP_MANIFEST_BYTES + 1);
+        limited
+            .read_to_string(&mut manifest_raw)
             .map_err(|e| format!("read manifest: {e}"))?;
+        if manifest_raw.len() as u64 > MAX_ZIP_MANIFEST_BYTES {
+            return Err("manifest.json exceeds size limit".into());
+        }
     }
     let mv: Value =
         serde_json::from_str(&manifest_raw).map_err(|e| format!("manifest JSON: {e}"))?;
@@ -169,22 +202,49 @@ pub fn install_zip_parser(db: &Database, zip_bytes: &[u8]) -> Result<UserParserR
         .get("entry")
         .and_then(|v| v.as_str())
         .unwrap_or("main.js")
+        .trim()
         .to_string();
+    if entry.is_empty()
+        || entry.contains("..")
+        || entry.starts_with('/')
+        || entry.starts_with('\\')
+    {
+        return Err("Invalid entry path in manifest.json".into());
+    }
     let mut code = String::new();
     {
-        let mut f = archive
+        let f = archive
             .by_name(&entry)
             .map_err(|_| format!("Entry {entry} not found in zip"))?;
-        f.read_to_string(&mut code)
+        let mut limited = f.take(MAX_ZIP_CODE_BYTES + 1);
+        limited
+            .read_to_string(&mut code)
             .map_err(|e| format!("read {entry}: {e}"))?;
+        if code.len() as u64 > MAX_ZIP_CODE_BYTES {
+            return Err(format!("{entry} exceeds 2 MiB size limit"));
+        }
     }
     let id = mv
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .to_string();
     if id.is_empty() {
         return Err("manifest.json missing id".into());
+    }
+    validate_user_parser_id(&id)?;
+    let kind = mv
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("parser")
+        .trim()
+        .to_string();
+    if !matches!(
+        kind.as_str(),
+        "parser" | "searcher" | "plugin" | "json-parser" | "engine"
+    ) {
+        return Err(format!("Unsupported module kind '{kind}'"));
     }
     let rec = UserParserRecord {
         id: id.clone(),
@@ -194,11 +254,7 @@ pub fn install_zip_parser(db: &Database, zip_bytes: &[u8]) -> Result<UserParserR
             .and_then(|v| v.as_str())
             .unwrap_or("1.0.0")
             .to_string(),
-        kind: mv
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("parser")
-            .to_string(),
+        kind,
         format: "js".to_string(),
         manifest_json: manifest_raw,
         enabled: true,
@@ -308,9 +364,11 @@ impl JsEngine {
     }
 
     fn ensure_started(&self) -> Result<std::sync::mpsc::Sender<JsCommand>, String> {
-        let mut guard = self.tx.lock().map_err(|e| e.to_string())?;
-        if let Some(sender) = guard.as_ref() {
-            return Ok(sender.clone());
+        {
+            let guard = self.tx.lock().map_err(|e| e.to_string())?;
+            if let Some(sender) = guard.as_ref() {
+                return Ok(sender.clone());
+            }
         }
 
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<JsCommand>();
@@ -339,6 +397,15 @@ impl JsEngine {
                 rt.set_memory_limit(48 * 1024 * 1024);
                 rt.set_max_stack_size(512 * 1024);
 
+                // Interrupt handler stops infinite JS loops in untrusted parsers cleanly
+                let vm_boot = Instant::now();
+                let deadline_ms = Arc::new(AtomicU64::new(0));
+                let deadline_check = deadline_ms.clone();
+                rt.set_interrupt_handler(Some(Box::new(move || {
+                    let dl = deadline_check.load(Ordering::Relaxed);
+                    dl != 0 && (vm_boot.elapsed().as_millis() as u64) >= dl
+                })));
+
                 let ctx = match Context::full(&rt) {
                     Ok(c) => c,
                     Err(e) => {
@@ -347,8 +414,11 @@ impl JsEngine {
                     }
                 };
 
+                // Bound module initialization to 15s so a broken user parser cannot hang startup
+                deadline_ms.store(vm_boot.elapsed().as_millis() as u64 + 15_000, Ordering::Relaxed);
+                let pending_mod: Rc<RefCell<Option<(String, String)>>> = Rc::new(RefCell::new(None));
                 let setup_res = ctx.with(|ctx| -> Result<(), String> {
-                    install_native_hooks(&ctx, dom.clone(), db.clone(), net.clone(), edge.clone(), rt_handle.clone())?;
+                    install_native_hooks(&ctx, dom.clone(), db.clone(), net.clone(), edge.clone(), rt_handle.clone(), pending_mod.clone())?;
                     ctx.eval::<(), _>(JS_WEB_POLYFILLS)
                         .map_err(|e| format!("polyfills: {e}"))?;
                     ctx.eval::<(), _>(JS_HOST_BOOTSTRAP)
@@ -358,17 +428,23 @@ impl JsEngine {
                     let disabled_builtins = db.disabled_builtin_modules();
                     for m in BUILTIN_MODULES {
                         if !disabled_builtins.contains(m.id) {
-                            load_single_module(&ctx, m.id, m.manifest, m.code);
+                            load_single_module(&ctx, &pending_mod, m.id, m.manifest, m.code);
                         }
                     }
                     // Load user-installed JS parsers from SQLite
                     for (rec, code) in db.list_user_parsers() {
                         if rec.enabled && rec.format == "js" {
-                            load_single_module(&ctx, &rec.id, &rec.manifest_json, &code);
+                            load_single_module(&ctx, &pending_mod, &rec.id, &rec.manifest_json, &code);
                         }
                     }
+                    // Seal module registration hooks permanently so no loaded parser can spoof another modId later
+                    pending_mod.borrow_mut().take();
+                    let _ = ctx.eval::<(), _>(
+                        "try { delete globalThis.__spModuleRegister; delete globalThis.__spBeginModule; delete globalThis.__spTakePendingModule; } catch(e) {}"
+                    );
                     Ok(())
                 });
+                deadline_ms.store(0, Ordering::Relaxed);
 
                 if let Err(e) = setup_res {
                     let _ = init_tx.send(Err(e));
@@ -383,6 +459,8 @@ impl JsEngine {
                     match cmd {
                         JsCommand::Shutdown => break,
                         JsCommand::Call { script_expr, reply } => {
+                            let call_dl = vm_boot.elapsed().as_millis() as u64 + 42_000;
+                            deadline_ms.store(call_dl, Ordering::Relaxed);
                             let eval_res: Result<String, String> = ctx.with(|ctx| {
                                 ctx.eval(script_expr.as_str())
                                     .map_err(|e| format!("js eval: {e}"))
@@ -422,6 +500,7 @@ impl JsEngine {
                                         let sleep_ms = (next_due as u64).min(250);
                                         std::thread::sleep(std::time::Duration::from_millis(sleep_ms.max(5)));
                                     }
+                                    deadline_ms.store(0, Ordering::Relaxed);
                                     let out = ctx.with(|ctx| {
                                         let _ = ctx.eval::<(), _>("if (globalThis.__spClearAllTimers) globalThis.__spClearAllTimers();");
                                         let raw_res = ctx.eval::<String, _>("globalThis.__spLastResult || '{}'")
@@ -432,8 +511,12 @@ impl JsEngine {
                                     rt.run_gc();
                                     out
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => {
+                                    deadline_ms.store(0, Ordering::Relaxed);
+                                    Err(e)
+                                }
                             };
+                            deadline_ms.store(0, Ordering::Relaxed);
                             // Clear parsed DOM trees after each page call to keep RSS minimal
                             dom.borrow_mut().clear();
                             let _ = reply.send(res);
@@ -446,13 +529,22 @@ impl JsEngine {
             })
             .map_err(|e| format!("spawn qjs thread: {e}"))?;
 
-        match init_rx.recv() {
+        match init_rx.recv_timeout(std::time::Duration::from_secs(20)) {
             Ok(Ok(())) => {
+                let mut guard = self.tx.lock().map_err(|e| e.to_string())?;
+                if let Some(existing) = guard.as_ref() {
+                    // Another thread won the startup race; shut down our duplicate VM cleanly
+                    let _ = cmd_tx.send(JsCommand::Shutdown);
+                    return Ok(existing.clone());
+                }
                 *guard = Some(cmd_tx.clone());
                 Ok(cmd_tx)
             }
             Ok(Err(e)) => Err(e),
-            Err(e) => Err(format!("qjs init channel: {e}")),
+            Err(_) => {
+                let _ = cmd_tx.send(JsCommand::Shutdown);
+                Err("QuickJS init timed out".into())
+            }
         }
     }
 
@@ -469,15 +561,20 @@ impl JsEngine {
             "#
         );
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        sender
-            .send(JsCommand::Call {
-                script_expr: wrapped,
-                reply: reply_tx,
-            })
-            .map_err(|e| format!("qjs send: {e}"))?;
-        let raw = reply_rx
-            .recv_timeout(std::time::Duration::from_secs(45))
-            .map_err(|_| "Parser timed out".to_string())??;
+        if let Err(e) = sender.send(JsCommand::Call {
+            script_expr: wrapped,
+            reply: reply_tx,
+        }) {
+            self.trim();
+            return Err(format!("qjs send: {e}"));
+        }
+        let raw = match reply_rx.recv_timeout(std::time::Duration::from_secs(45)) {
+            Ok(res) => res?,
+            Err(_) => {
+                self.trim();
+                return Err("Parser timed out".to_string());
+            }
+        };
         let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("bad parser json: {e}"))?;
         if parsed.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
@@ -596,17 +693,18 @@ impl JsEngine {
     }
 }
 
-fn load_single_module(ctx: &rquickjs::Ctx<'_>, id: &str, manifest: &str, code: &str) {
-    let id_js = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into());
-    let manifest_js = serde_json::to_string(manifest).unwrap_or_else(|_| "\"{}\"".into());
-    let pre = format!("globalThis.__spBeginModule({id_js}, {manifest_js});");
-    if let Err(e) = ctx.eval::<(), _>(pre.as_str()) {
-        tracing::warn!(module = id, %e, "begin module failed");
-        return;
-    }
+fn load_single_module(
+    ctx: &rquickjs::Ctx<'_>,
+    pending_mod: &Rc<RefCell<Option<(String, String)>>>,
+    id: &str,
+    manifest: &str,
+    code: &str,
+) {
+    *pending_mod.borrow_mut() = Some((id.to_string(), manifest.to_string()));
     if let Err(e) = ctx.eval::<(), _>(code) {
         tracing::warn!(module = id, %e, "module eval failed");
     }
+    pending_mod.borrow_mut().take();
 }
 
 fn opt_string(v: Option<&Value>) -> Option<String> {
@@ -848,8 +946,20 @@ fn install_native_hooks(
     net: NetClient,
     edge: EdgeProxyManager,
     rt: tokio::runtime::Handle,
+    pending_mod: Rc<RefCell<Option<(String, String)>>>,
 ) -> Result<(), String> {
     let g = ctx.globals();
+
+    let pm_take = pending_mod;
+    g.set(
+        "__spTakePendingModule",
+        Function::new(ctx.clone(), move || -> Option<String> {
+            let (id, manifest) = pm_take.borrow_mut().take()?;
+            Some(json!({ "id": id, "manifest": manifest }).to_string())
+        })
+        .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
 
     // DOMParser hooks
     let d1 = dom.clone();
@@ -1075,9 +1185,10 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    // Native HTTP fetch (transparently applies MirrorManager + EdgeProxyManager!)
+    // Native HTTP fetch (transparently applies MirrorManager + EdgeProxyManager + SSRF protection!)
     let net_fetch = net;
     let rt_fetch = rt;
+    let db_fetch = db.clone();
     g.set(
         "__spNativeFetch",
         Function::new(ctx.clone(), move |req_json: String| -> String {
@@ -1113,6 +1224,11 @@ fn install_native_hooks(
                 .get("rawFetch")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
+            let caller_mod = v
+                .get("callerMod")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let allow_lan = is_allowed_user_lan_target(&db_fetch, caller_mod, &url);
             let opts = HttpFetchOptions {
                 method,
                 headers,
@@ -1127,6 +1243,7 @@ fn install_native_hooks(
                     .get("charset")
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string()),
+                block_private: !allow_lan,
                 ..Default::default()
             };
             if raw_fetch {
@@ -1234,7 +1351,25 @@ fn install_native_hooks(
     g.set(
         "__spSourcesList",
         Function::new(ctx.clone(), move || -> String {
-            serde_json::to_string(&db_src.list_sources()).unwrap_or_else(|_| "[]".into())
+            // Strip credentials (username/password) before exposing sources to JS parsers
+            let sanitized: Vec<Value> = db_src
+                .list_sources()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "url": s.url,
+                        "type": s.source_type,
+                        "parserId": s.parser_id,
+                        "enabled": s.enabled,
+                        "builtin": s.builtin,
+                        "sortOrder": s.sort_order,
+                        "epgUrl": s.epg_url,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&sanitized).unwrap_or_else(|_| "[]".into())
         })
         .map_err(|e| e.to_string())?,
     )
@@ -1297,8 +1432,157 @@ fn install_native_hooks(
     Ok(())
 }
 
+/// Allows LAN/loopback parser fetches ONLY for compiled-in built-in modules
+/// (`sp.torrserve`, `sp.searcher.jackett`, `sp.searcher.jacred`) targeting exact host:port
+/// endpoints explicitly configured for that module (plus TorrServe default `127.0.0.1:8090`).
+/// Never allows cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, or internal Seedpipe ports (`7373..=7380`).
+fn is_allowed_user_lan_target(db: &Database, caller_mod: &str, raw_url: &str) -> bool {
+    if !matches!(
+        caller_mod,
+        "sp.torrserve" | "sp.searcher.jackett" | "sp.searcher.jacred"
+    ) {
+        return false;
+    }
+    if !BUILTIN_MODULES.iter().any(|m| m.id == caller_mod) {
+        return false;
+    }
+    let Ok(target) = Url::parse(raw_url) else {
+        return false;
+    };
+    if target.scheme() != "http" && target.scheme() != "https" {
+        return false;
+    }
+    let Some(t_host) = target.host_str() else {
+        return false;
+    };
+    let clean_host = t_host.trim_start_matches('[').trim_end_matches(']');
+    let t_port = target.port_or_known_default();
+    let t_host_lc = clean_host.to_lowercase();
+
+    // Never allow cloud metadata / link-local / unspecified or our own Seedpipe relay ports
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        let is_metadata = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+                } else {
+                    (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                }
+            }
+        };
+        if is_metadata {
+            return false;
+        }
+        if ip.is_loopback() && t_port.is_some_and(|p| (7373..=7380).contains(&p)) {
+            return false;
+        }
+    } else if (t_host_lc == "localhost" || t_host_lc.ends_with(".localhost"))
+        && t_port.is_some_and(|p| (7373..=7380).contains(&p))
+    {
+        return false;
+    }
+
+    let mut configured: Vec<String> = Vec::new();
+    match caller_mod {
+        "sp.torrserve" => {
+            configured.push("http://127.0.0.1:8090".to_string());
+            if let Some(val) = db.get_module_setting("sp.torrserve", "url")
+                && let Some(s) = val.as_str()
+            {
+                let p = s.trim();
+                if !p.is_empty() {
+                    let normalized = if p.starts_with("http://") || p.starts_with("https://") {
+                        p.to_string()
+                    } else if p.contains(':') {
+                        format!("http://{p}")
+                    } else {
+                        format!("http://{p}:8090")
+                    };
+                    configured.push(normalized);
+                }
+            }
+        }
+        "sp.searcher.jackett" => {
+            if let Some(val) = db.get_module_setting("sp.searcher.jackett", "url")
+                && let Some(s) = val.as_str()
+            {
+                let p = s.trim();
+                if !p.is_empty() {
+                    configured.push(p.to_string());
+                }
+            }
+        }
+        "sp.searcher.jacred" => {
+            for key in ["mirrors", "servers"] {
+                if let Some(val) = db.get_module_setting("sp.searcher.jacred", key)
+                    && let Some(s) = val.as_str()
+                {
+                    for part in s.split(|c| c == ',' || c == '\n' || c == ';') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            configured.push(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => return false,
+    }
+
+    for entry in configured {
+        let with_scheme = if entry.starts_with("http://") || entry.starts_with("https://") {
+            entry
+        } else {
+            format!("http://{entry}")
+        };
+        if let Ok(cu) = Url::parse(&with_scheme)
+            && let Some(ch) = cu.host_str()
+        {
+            let ch_lc = ch.trim_start_matches('[').trim_end_matches(']').to_lowercase();
+            if ch_lc == t_host_lc && cu.port_or_known_default() == t_port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const JS_HOST_BOOTSTRAP: &str = r#"
 (function(global) {
+  // Capture privileged host bridges in closure and remove from globalThis so untrusted
+  // user parsers can ONLY access settings/storage/fetch scoped to their own bound modId.
+  var _spTakePendingModule = global.__spTakePendingModule;
+  var _spNativeFetch = global.__spNativeFetch;
+  var _spSettingGet = global.__spSettingGet;
+  var _spSettingSet = global.__spSettingSet;
+  var _spKvGet = global.__spKvGet;
+  var _spKvSet = global.__spKvSet;
+  var _spKvDel = global.__spKvDel;
+  var _spSourcesList = global.__spSourcesList;
+  var _spModulesList = global.__spModulesList;
+  var _spProxyTemplate = global.__spProxyTemplate;
+  var _spTimeoutSec = global.__spTimeoutSec;
+  var _spLocale = global.__spLocale;
+  try {
+    delete global.__spTakePendingModule;
+    delete global.__spNativeFetch;
+    delete global.__spSettingGet;
+    delete global.__spSettingSet;
+    delete global.__spKvGet;
+    delete global.__spKvSet;
+    delete global.__spKvDel;
+    delete global.__spSourcesList;
+    delete global.__spModulesList;
+    delete global.__spProxyTemplate;
+    delete global.__spTimeoutSec;
+    delete global.__spLocale;
+  } catch (e) {}
+
   var parsers = [];
   var cardSearchers = [];
   var settingsSections = [];
@@ -1345,7 +1629,7 @@ const JS_HOST_BOOTSTRAP: &str = r#"
     var modListeners = {};
     function doFetch(url, opts, proxied) {
       var o = opts || {};
-      var res = JSON.parse(__spNativeFetch(JSON.stringify({
+      var res = JSON.parse(_spNativeFetch(JSON.stringify({
         url: String(url),
         method: o.method || (o.post ? 'POST' : 'GET'),
         headers: o.headers || {},
@@ -1353,7 +1637,8 @@ const JS_HOST_BOOTSTRAP: &str = r#"
         timeoutMs: o.timeoutMs || null,
         proxied: Boolean(proxied),
         cookies: Boolean(o.cookies || o.withCookies),
-        charset: o.charset || null
+        charset: o.charset || null,
+        callerMod: modId
       })));
       if (!res.ok) {
         var err = new Error(res.error || 'Network error');
@@ -1367,11 +1652,11 @@ const JS_HOST_BOOTSTRAP: &str = r#"
       moduleId: modId,
       apiVersion: 1,
       locale: function() {
-        try { return __spLocale() || 'ru'; } catch (e) { return 'ru'; }
+        try { return _spLocale() || 'ru'; } catch (e) { return 'ru'; }
       },
       t: function(key, vars) {
         var lang = 'ru';
-        try { lang = __spLocale() || 'ru'; } catch (e) {}
+        try { lang = _spLocale() || 'ru'; } catch (e) {}
         var dict = strings[lang] || strings.ru || strings.en || {};
         var text = dict[key] !== undefined ? String(dict[key]) : String(key);
         if (vars && typeof vars === 'object') {
@@ -1406,7 +1691,7 @@ const JS_HOST_BOOTSTRAP: &str = r#"
       },
       settings: {
         get: function(key, fallback) {
-          var raw = __spSettingGet(modId, String(key));
+          var raw = _spSettingGet(modId, String(key));
           if (raw === undefined || raw === null) {
             if (Object.prototype.hasOwnProperty.call(manifestDefaults, key)) return manifestDefaults[key];
             return fallback;
@@ -1414,7 +1699,7 @@ const JS_HOST_BOOTSTRAP: &str = r#"
           try { return JSON.parse(raw); } catch (e) { return raw; }
         },
         set: function(key, value) {
-          __spSettingSet(modId, String(key), JSON.stringify(value));
+          _spSettingSet(modId, String(key), JSON.stringify(value));
           var cbs = modListeners[key] || [];
           cbs.forEach(function(fn) { try { fn(value); } catch (e) {} });
           return Promise.resolve();
@@ -1427,25 +1712,25 @@ const JS_HOST_BOOTSTRAP: &str = r#"
       },
       storage: {
         get: function(key) {
-          var raw = __spKvGet(modId, String(key));
+          var raw = _spKvGet(modId, String(key));
           if (raw === undefined || raw === null) return Promise.resolve(null);
           try { return Promise.resolve(JSON.parse(raw)); } catch (e) { return Promise.resolve(raw); }
         },
         set: function(key, value) {
-          __spKvSet(modId, String(key), JSON.stringify(value));
+          _spKvSet(modId, String(key), JSON.stringify(value));
           return Promise.resolve();
         },
         remove: function(key) {
-          __spKvDel(modId, String(key));
+          _spKvDel(modId, String(key));
           return Promise.resolve();
         }
       },
       config: {
-        proxyTemplate: function() { return __spProxyTemplate(); },
-        timeoutSec: function() { return __spTimeoutSec(); }
+        proxyTemplate: function() { return _spProxyTemplate(); },
+        timeoutSec: function() { return _spTimeoutSec(); }
       },
       sources: {
-        list: function() { try { return JSON.parse(__spSourcesList()); } catch (e) { return []; } }
+        list: function() { try { return JSON.parse(_spSourcesList()); } catch (e) { return []; } }
       },
       cardSearchers: {
         list: function() {
@@ -1461,7 +1746,7 @@ const JS_HOST_BOOTSTRAP: &str = r#"
       },
       modules: {
         list: function() {
-          try { return JSON.parse(__spModulesList()); } catch (e) { return []; }
+          try { return JSON.parse(_spModulesList()); } catch (e) { return []; }
         },
         installFromUrl: function() { return Promise.resolve({ok:false}); }
       },
@@ -1487,14 +1772,16 @@ const JS_HOST_BOOTSTRAP: &str = r#"
     };
   }
 
-  global.__spBeginModule = function(id, manifestJson) {
-    currentModuleId = id;
-    try { currentManifest = JSON.parse(manifestJson || '{}'); } catch (e) { currentManifest = {}; }
-  };
-
   global.__spModuleRegister = function(registerFn) {
     try {
-      var api = makeSpApi(currentModuleId, currentManifest);
+      var raw = _spTakePendingModule ? _spTakePendingModule() : null;
+      if (!raw) return;
+      var meta = JSON.parse(raw);
+      var modId = String((meta && meta.id) || '');
+      var manifest = {};
+      try { manifest = JSON.parse((meta && meta.manifest) || '{}'); } catch (e) { manifest = {}; }
+      if (!modId) return;
+      var api = makeSpApi(modId, manifest);
       registerFn(api);
     } catch (e) {
       /* isolate faulty user module */
@@ -1550,7 +1837,7 @@ const JS_HOST_BOOTSTRAP: &str = r#"
   function isModuleSourceEnabled(modId) {
     if (!modId) return true;
     try {
-      var srcs = JSON.parse(__spSourcesList() || '[]');
+      var srcs = JSON.parse(_spSourcesList() || '[]');
       for (var i = 0; i < srcs.length; i++) {
         if (srcs[i] && srcs[i].parserId === modId) {
           return srcs[i].enabled !== false;

@@ -54,6 +54,8 @@ object SettingsScreens {
         onTabChanged: (String) -> Unit = {},
         onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
         onUiScaleChanged: (Int) -> Unit = {},
+        onLanguageChanged: () -> Unit = {},
+        onPickLocalFile: (((android.net.Uri) -> Unit) -> Unit)? = null,
         onSettingsChanged: () -> Unit,
     ): View {
         val t = ThemeEngine.tokens
@@ -196,10 +198,10 @@ object SettingsScreens {
                     }
                     if (focusContent) focusFirstContentRow()
                 }
-                "player" -> renderPlayerTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onSettingsChanged)
-                "edge" -> renderEdgeTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow)
-                "ui" -> renderUiTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onUiScaleChanged, onSettingsChanged)
-                "about" -> renderAboutTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onOpenDiag = { openView("diag", true) }, onUiScaleChanged = onUiScaleChanged, onSettingsChanged = onSettingsChanged)
+                "player" -> renderPlayerTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow, onSettingsChanged)
+                "edge" -> renderEdgeTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow)
+                "ui" -> renderUiTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow, onUiScaleChanged, onLanguageChanged, onPickLocalFile, onSettingsChanged)
+                "about" -> renderAboutTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onOpenDiag = { openView("diag", true) }, onUiScaleChanged = onUiScaleChanged, onLanguageChanged = onLanguageChanged, onSettingsChanged = onSettingsChanged)
                 "diag" -> renderDiagTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onSettingsChanged)
             }
         }
@@ -284,22 +286,28 @@ object SettingsScreens {
     private fun renderPlayerTab(
         activity: Activity,
         scope: CoroutineScope,
+        scroll: ScrollView,
         box: LinearLayout,
         focusContent: Boolean,
+        focusRowIndex: Int,
         onUpFromFirst: () -> Unit,
         focusFirst: () -> Unit,
         onSettingsChanged: () -> Unit,
     ) {
         scope.launch {
             val s = CoreBridge.optDataObject(CoreBridge.call("settings.get"))
+            val jacredResp = CoreBridge.call("parsers.getAllSettings", JSONObject().put("moduleId", "sp.searcher.jacred"))
+            val jacredMirrors = CoreBridge.optDataObject(jacredResp).optString("mirrors", "").trim()
+
+            val savedScrollY = if (focusRowIndex >= 0) scroll.scrollY else 0
+            box.removeAllViews()
+
             fun savePatch(focusIdx: Int, block: JSONObject.() -> Unit) {
                 s.block()
                 scope.launch {
                     CoreBridge.call("settings.save", s)
                     onSettingsChanged()
-                    box.removeAllViews()
-                    renderPlayerTab(activity, scope, box, false, onUpFromFirst, focusFirst, onSettingsChanged)
-                    focusRowAt(box, focusIdx)
+                    renderPlayerTab(activity, scope, scroll, box, false, focusIdx, onUpFromFirst, focusFirst, onSettingsChanged)
                 }
             }
 
@@ -361,14 +369,13 @@ object SettingsScreens {
                 }
             }
 
-            val jacredResp = CoreBridge.call("parsers.getAllSettings", JSONObject().put("moduleId", "sp.searcher.jacred"))
-            val jacredMirrors = CoreBridge.optDataObject(jacredResp).optString("mirrors", "").trim()
             addSettingRow(
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.settings_jacred_servers),
                 subtitle = activity.getString(R.string.settings_jacred_servers_desc),
-                value = jacredMirrors.ifBlank { activity.getString(R.string.common_off) },
+                value = jacredMirrors.ifBlank { toggleIndicatorText(activity, false) },
+                valueColorOverride = if (jacredMirrors.isBlank()) toggleIndicatorColor(false) else null,
             ) {
                 FocusTrapDialog.showInput(
                     activity,
@@ -386,9 +393,7 @@ object SettingsScreens {
                                 .put("value", cleaned),
                         )
                         onSettingsChanged()
-                        box.removeAllViews()
-                        renderPlayerTab(activity, scope, box, false, onUpFromFirst, focusFirst, onSettingsChanged)
-                        focusRowAt(box, 3)
+                        renderPlayerTab(activity, scope, scroll, box, false, 3, onUpFromFirst, focusFirst, onSettingsChanged)
                     }
                 }
             }
@@ -398,7 +403,8 @@ object SettingsScreens {
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.settings_torrserve_url),
-                value = torrUrl.ifBlank { activity.getString(R.string.common_off) },
+                value = torrUrl.ifBlank { toggleIndicatorText(activity, false) },
+                valueColorOverride = if (torrUrl.isBlank()) toggleIndicatorColor(false) else null,
             ) {
                 FocusTrapDialog.showInput(activity, activity.getString(R.string.settings_torrserve_url), torrUrl, "http://192.168.1.10:8090") { v ->
                     savePatch(4) { put("torrserveUrl", v.trim()) }
@@ -410,7 +416,8 @@ object SettingsScreens {
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.settings_udpxy_url),
-                value = udpxy.ifBlank { activity.getString(R.string.common_off) },
+                value = udpxy.ifBlank { toggleIndicatorText(activity, false) },
+                valueColorOverride = if (udpxy.isBlank()) toggleIndicatorColor(false) else null,
             ) {
                 FocusTrapDialog.showInput(activity, activity.getString(R.string.settings_udpxy_url), udpxy, "http://192.168.1.1:4022") { v ->
                     savePatch(5) { put("udpxyUrl", v.trim().trimEnd('/')) }
@@ -430,7 +437,109 @@ object SettingsScreens {
                 }
             }
 
-            if (focusContent) focusFirst()
+            var skipIntro = com.sergplayer.lite.player.SkipPrefs.isSkipIntroEnabled(activity)
+            lateinit var skipIntroRow: View
+            skipIntroRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_skip_intro),
+                subtitle = activity.getString(R.string.settings_skip_intro_desc),
+                value = toggleIndicatorText(activity, skipIntro),
+                valueColorOverride = toggleIndicatorColor(skipIntro),
+                showChevron = false,
+            ) {
+                skipIntro = !skipIntro
+                com.sergplayer.lite.player.SkipPrefs.setSkipIntroEnabled(activity, skipIntro)
+                setRowToggleState(activity, skipIntroRow, skipIntro)
+            }
+
+            var skipPreview = com.sergplayer.lite.player.SkipPrefs.isSkipPreviewEnabled(activity)
+            lateinit var skipPreviewRow: View
+            skipPreviewRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_skip_preview),
+                subtitle = activity.getString(R.string.settings_skip_preview_desc),
+                value = toggleIndicatorText(activity, skipPreview),
+                valueColorOverride = toggleIndicatorColor(skipPreview),
+                showChevron = false,
+            ) {
+                skipPreview = !skipPreview
+                com.sergplayer.lite.player.SkipPrefs.setSkipPreviewEnabled(activity, skipPreview)
+                setRowToggleState(activity, skipPreviewRow, skipPreview)
+            }
+
+            var countdownSec = com.sergplayer.lite.player.SkipPrefs.getSkipCountdownSec(activity)
+            lateinit var countdownRow: View
+            countdownRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_skip_countdown),
+                subtitle = activity.getString(R.string.settings_skip_countdown_desc),
+                value = "$countdownSec ${activity.getString(R.string.sub_sec)}",
+            ) {
+                val opts = com.sergplayer.lite.player.SkipPrefs.COUNTDOWN_OPTIONS.map {
+                    FocusTrapDialog.Option(it.toString(), "$it ${activity.getString(R.string.sub_sec)}")
+                }
+                FocusTrapDialog.showSelect(
+                    activity,
+                    activity.getString(R.string.settings_skip_countdown),
+                    opts,
+                    countdownSec.toString(),
+                ) { opt ->
+                    countdownSec = opt.value.toIntOrNull() ?: 6
+                    com.sergplayer.lite.player.SkipPrefs.setSkipCountdownSec(activity, countdownSec)
+                    setRowValueText(countdownRow, "$countdownSec ${activity.getString(R.string.sub_sec)}")
+                    UiIcons.focusViewWhenReady(countdownRow)
+                }
+            }
+
+            var seasonPremiere3x = com.sergplayer.lite.player.SkipPrefs.isSeasonPremiere3xEnabled(activity)
+            lateinit var seasonPremiere3xRow: View
+            seasonPremiere3xRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_skip_season_premiere_3x),
+                subtitle = activity.getString(R.string.settings_skip_season_premiere_3x_desc),
+                value = toggleIndicatorText(activity, seasonPremiere3x),
+                valueColorOverride = toggleIndicatorColor(seasonPremiere3x),
+                showChevron = false,
+            ) {
+                seasonPremiere3x = !seasonPremiere3x
+                com.sergplayer.lite.player.SkipPrefs.setSeasonPremiere3xEnabled(activity, seasonPremiere3x)
+                setRowToggleState(activity, seasonPremiere3xRow, seasonPremiere3x)
+            }
+
+            var minIntroSec = com.sergplayer.lite.player.SkipPrefs.getSkipMinIntroSec(activity)
+            lateinit var minIntroRow: View
+            minIntroRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_skip_min_intro),
+                subtitle = activity.getString(R.string.settings_skip_min_intro_desc),
+                value = "$minIntroSec ${activity.getString(R.string.sub_sec)}",
+            ) {
+                val opts = com.sergplayer.lite.player.SkipPrefs.MIN_INTRO_OPTIONS.map {
+                    FocusTrapDialog.Option(it.toString(), "$it ${activity.getString(R.string.sub_sec)}")
+                }
+                FocusTrapDialog.showSelect(
+                    activity,
+                    activity.getString(R.string.settings_skip_min_intro),
+                    opts,
+                    minIntroSec.toString(),
+                ) { opt ->
+                    minIntroSec = opt.value.toIntOrNull() ?: 10
+                    com.sergplayer.lite.player.SkipPrefs.setSkipMinIntroSec(activity, minIntroSec)
+                    setRowValueText(minIntroRow, "$minIntroSec ${activity.getString(R.string.sub_sec)}")
+                    UiIcons.focusViewWhenReady(minIntroRow)
+                }
+            }
+
+            if (focusRowIndex >= 0) {
+                restoreFocusAndScroll(scroll, box, focusRowIndex, savedScrollY)
+            } else if (focusContent) {
+                focusFirst()
+            }
         }
     }
 
@@ -443,41 +552,36 @@ object SettingsScreens {
     private fun renderEdgeTab(
         activity: Activity,
         scope: CoroutineScope,
+        scroll: ScrollView,
         box: LinearLayout,
         focusContent: Boolean,
+        focusRowIndex: Int,
         onUpFromFirst: () -> Unit,
         focusFirst: () -> Unit,
     ) {
         scope.launch {
             val cfg = CoreBridge.optDataObject(CoreBridge.call("edge.getConfig"))
+            val savedScrollY = if (focusRowIndex >= 0) scroll.scrollY else 0
+            box.removeAllViews()
             val mode = cfg.optString("mode", "auto_cascade")
-            val enabled = mode != "disabled"
-
-            addSettingRow(
+            var enabled = mode != "disabled"
+            lateinit var edgeToggleRow: View
+            edgeToggleRow = addSettingRow(
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.edge_cascade_toggle),
                 subtitle = activity.getString(R.string.edge_cascade_desc),
-                value = activity.getString(if (enabled) R.string.common_on else R.string.common_off),
+                value = toggleIndicatorText(activity, enabled),
+                valueColorOverride = toggleIndicatorColor(enabled),
+                showChevron = false,
                 isFirst = true,
                 onUpFromFirst = onUpFromFirst,
             ) {
-                FocusTrapDialog.showSelect(
-                    activity,
-                    activity.getString(R.string.edge_cascade_toggle),
-                    listOf(
-                        FocusTrapDialog.Option("on", activity.getString(R.string.common_on)),
-                        FocusTrapDialog.Option("off", activity.getString(R.string.common_off)),
-                    ),
-                    if (enabled) "on" else "off",
-                ) { opt ->
-                    cfg.put("mode", if (opt.value == "on") "auto_cascade" else "disabled")
-                    scope.launch {
-                        CoreBridge.call("edge.saveConfig", cfg)
-                        box.removeAllViews()
-                        renderEdgeTab(activity, scope, box, false, onUpFromFirst, focusFirst)
-                        focusRowAt(box, 0)
-                    }
+                enabled = !enabled
+                setRowToggleState(activity, edgeToggleRow, enabled)
+                cfg.put("mode", if (enabled) "auto_cascade" else "disabled")
+                scope.launch {
+                    CoreBridge.call("edge.saveConfig", cfg)
                 }
             }
 
@@ -517,30 +621,180 @@ object SettingsScreens {
                 }
             }
 
-            if (focusContent) focusFirst()
+            if (focusRowIndex >= 0) {
+                restoreFocusAndScroll(scroll, box, focusRowIndex, savedScrollY)
+            } else if (focusContent) {
+                focusFirst()
+            }
         }
     }
 
     private fun renderUiTab(
         activity: Activity,
         scope: CoroutineScope,
+        scroll: ScrollView,
         box: LinearLayout,
         focusContent: Boolean,
+        focusRowIndex: Int,
         onUpFromFirst: () -> Unit,
         focusFirst: () -> Unit,
         onUiScaleChanged: (Int) -> Unit,
+        onLanguageChanged: () -> Unit,
+        onPickLocalFile: (((android.net.Uri) -> Unit) -> Unit)?,
         onSettingsChanged: () -> Unit,
     ) {
         scope.launch {
             val s = CoreBridge.optDataObject(CoreBridge.call("settings.get"))
+            val savedScrollY = if (focusRowIndex >= 0) scroll.scrollY else 0
+            box.removeAllViews()
             fun savePatch(focusIdx: Int, block: JSONObject.() -> Unit) {
                 s.block()
                 scope.launch {
                     CoreBridge.call("settings.save", s)
                     onSettingsChanged()
-                    box.removeAllViews()
-                    renderUiTab(activity, scope, box, false, onUpFromFirst, focusFirst, onUiScaleChanged, onSettingsChanged)
-                    focusRowAt(box, focusIdx)
+                    renderUiTab(activity, scope, scroll, box, false, focusIdx, onUpFromFirst, focusFirst, onUiScaleChanged, onLanguageChanged, onPickLocalFile, onSettingsChanged)
+                }
+            }
+
+            fun applySelectedLanguage(mode: String) {
+                LanguageManager.setSelectedMode(activity, mode)
+                val resolvedCode = LanguageManager.resolveActiveMeta(activity).code
+                scope.launch {
+                    s.put("language", resolvedCode)
+                    CoreBridge.call("settings.save", s)
+                    onSettingsChanged()
+                    onLanguageChanged()
+                }
+            }
+
+            val langMode = LanguageManager.getSelectedMode(activity)
+            val resolvedLang = LanguageManager.resolveActiveMeta(activity)
+            val langDisplayValue = if (langMode == LanguageManager.MODE_AUTO) {
+                activity.getString(R.string.settings_lang_auto_fmt, resolvedLang.nativeName)
+            } else {
+                resolvedLang.nativeName
+            }
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.settings_language),
+                subtitle = activity.getString(R.string.settings_language_desc),
+                value = langDisplayValue,
+                isFirst = true,
+                onUpFromFirst = onUpFromFirst,
+            ) {
+                val allLangs = LanguageManager.listAllLanguages(activity)
+                val customLangs = LanguageManager.getCustomLanguages(activity)
+                val autoResolved = LanguageManager.resolveLanguageMeta(
+                    LanguageManager.MODE_AUTO,
+                    LanguageManager.getSystemLocale(),
+                    allLangs,
+                )
+                val opts = mutableListOf<FocusTrapDialog.Option>()
+                opts.add(
+                    FocusTrapDialog.Option(
+                        LanguageManager.MODE_AUTO,
+                        activity.getString(R.string.settings_lang_auto_fmt, autoResolved.nativeName),
+                    ),
+                )
+                for (lang in allLangs) {
+                    val label = if (lang.builtin) lang.nativeName else "${lang.nativeName} (${lang.code})"
+                    opts.add(FocusTrapDialog.Option(lang.code, label))
+                }
+                opts.add(FocusTrapDialog.Option("__add_url__", activity.getString(R.string.settings_lang_add_url)))
+                if (onPickLocalFile != null) {
+                    opts.add(FocusTrapDialog.Option("__add_file__", activity.getString(R.string.settings_lang_add_file)))
+                }
+                opts.add(FocusTrapDialog.Option("__export_tpl__", activity.getString(R.string.settings_lang_export_tpl)))
+                if (customLangs.isNotEmpty()) {
+                    opts.add(FocusTrapDialog.Option("__delete__", activity.getString(R.string.settings_lang_delete)))
+                }
+
+                FocusTrapDialog.showSelect(
+                    activity,
+                    activity.getString(R.string.settings_language),
+                    opts,
+                    langMode,
+                ) { picked ->
+                    when (picked.value) {
+                        "__add_url__" -> {
+                            FocusTrapDialog.showInput(
+                                activity,
+                                activity.getString(R.string.settings_lang_add_url),
+                                "",
+                                activity.getString(R.string.settings_lang_url_hint),
+                            ) { rawUrl ->
+                                if (rawUrl.isBlank()) return@showInput
+                                Toast.makeText(activity, activity.getString(R.string.common_loading), Toast.LENGTH_SHORT).show()
+                                scope.launch {
+                                    val res = LanguageManager.installLanguagePackFromUrl(activity, rawUrl)
+                                    res.onSuccess { meta ->
+                                        Toast.makeText(activity, activity.getString(R.string.settings_lang_added, meta.nativeName), Toast.LENGTH_SHORT).show()
+                                        applySelectedLanguage(meta.code)
+                                    }.onFailure { err ->
+                                        Toast.makeText(activity, activity.getString(R.string.settings_lang_error, err.message ?: "error"), Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        }
+                        "__add_file__" -> {
+                            onPickLocalFile?.invoke { uri ->
+                                scope.launch {
+                                    val jsonRes = withContext(Dispatchers.IO) {
+                                        try {
+                                            val text = activity.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                                ?: return@withContext Result.failure<LanguageManager.LanguageMeta>(IllegalStateException("empty stream"))
+                                            LanguageManager.installLanguagePackJson(activity, text)
+                                        } catch (e: Throwable) {
+                                            Result.failure(e)
+                                        }
+                                    }
+                                    jsonRes.onSuccess { meta ->
+                                        Toast.makeText(activity, activity.getString(R.string.settings_lang_added, meta.nativeName), Toast.LENGTH_SHORT).show()
+                                        applySelectedLanguage(meta.code)
+                                    }.onFailure { err ->
+                                        Toast.makeText(activity, activity.getString(R.string.settings_lang_error, err.message ?: "error"), Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        }
+                        "__export_tpl__" -> {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { LanguageManager.exportTemplateJson(activity) }
+                                res.onSuccess { path ->
+                                    FocusTrapDialog.showMessage(
+                                        activity,
+                                        activity.getString(R.string.settings_lang_export_tpl),
+                                        activity.getString(R.string.settings_lang_exported, path),
+                                    )
+                                }.onFailure { err ->
+                                    Toast.makeText(activity, activity.getString(R.string.settings_lang_error, err.message ?: "error"), Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                        "__delete__" -> {
+                            val delOpts = customLangs.map { FocusTrapDialog.Option(it.code, "${it.nativeName} (${it.code})") }
+                            FocusTrapDialog.showSelect(
+                                activity,
+                                activity.getString(R.string.settings_lang_delete),
+                                delOpts,
+                            ) { toDel ->
+                                val wasActive = langMode.equals(toDel.value, ignoreCase = true)
+                                LanguageManager.deleteCustomLanguage(activity, toDel.value)
+                                Toast.makeText(activity, activity.getString(R.string.settings_lang_deleted, toDel.label), Toast.LENGTH_SHORT).show()
+                                if (wasActive) {
+                                    applySelectedLanguage(LanguageManager.MODE_AUTO)
+                                } else {
+                                    renderUiTab(activity, scope, scroll, box, false, 0, onUpFromFirst, focusFirst, onUiScaleChanged, onLanguageChanged, onPickLocalFile, onSettingsChanged)
+                                }
+                            }
+                        }
+                        else -> {
+                            if (picked.value != langMode) {
+                                applySelectedLanguage(picked.value)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -551,8 +805,6 @@ object SettingsScreens {
                 title = activity.getString(R.string.settings_ui_scale),
                 subtitle = activity.getString(R.string.settings_ui_scale_desc),
                 value = "$curUiScale%",
-                isFirst = true,
-                onUpFromFirst = onUpFromFirst,
             ) {
                 val opts = listOf(85, 100, 115, 130).map { FocusTrapDialog.Option(it.toString(), "$it%") }
                 FocusTrapDialog.showSelect(activity, activity.getString(R.string.settings_ui_scale), opts, curUiScale.toString()) { opt ->
@@ -564,8 +816,9 @@ object SettingsScreens {
                 }
             }
 
-            val defaultStart = UiScaleHelper.getDefaultStartScreen(activity)
-            addSettingRow(
+            var defaultStart = UiScaleHelper.getDefaultStartScreen(activity)
+            lateinit var defaultStartRow: View
+            defaultStartRow = addSettingRow(
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.settings_default_start),
@@ -581,37 +834,30 @@ object SettingsScreens {
                     ),
                     defaultStart,
                 ) { opt ->
-                    UiScaleHelper.setDefaultStartScreen(activity, opt.value)
-                    box.removeAllViews()
-                    renderUiTab(activity, scope, box, false, onUpFromFirst, focusFirst, onUiScaleChanged, onSettingsChanged)
-                    focusRowAt(box, 1)
+                    defaultStart = opt.value
+                    UiScaleHelper.setDefaultStartScreen(activity, defaultStart)
+                    setRowValueText(defaultStartRow, activity.getString(if (defaultStart == "sources") R.string.rail_sources else R.string.nav_home))
+                    UiIcons.focusViewWhenReady(defaultStartRow)
                 }
             }
 
-            val openLast = UiScaleHelper.isOpenLastCatalogEnabled(activity)
-            addSettingRow(
+            var openLast = UiScaleHelper.isOpenLastCatalogEnabled(activity)
+            lateinit var openLastRow: View
+            openLastRow = addSettingRow(
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.settings_open_last_catalog),
                 subtitle = activity.getString(R.string.settings_open_last_catalog_desc),
-                value = activity.getString(if (openLast) R.string.common_on else R.string.common_off),
+                value = toggleIndicatorText(activity, openLast),
+                valueColorOverride = toggleIndicatorColor(openLast),
+                showChevron = false,
             ) {
-                FocusTrapDialog.showSelect(
-                    activity,
-                    activity.getString(R.string.settings_open_last_catalog),
-                    listOf(
-                        FocusTrapDialog.Option("on", activity.getString(R.string.common_on)),
-                        FocusTrapDialog.Option("off", activity.getString(R.string.common_off)),
-                    ),
-                    if (openLast) "on" else "off",
-                ) { opt ->
-                    UiScaleHelper.setOpenLastCatalogEnabled(activity, opt.value == "on")
-                    box.removeAllViews()
-                    renderUiTab(activity, scope, box, false, onUpFromFirst, focusFirst, onUiScaleChanged, onSettingsChanged)
-                    focusRowAt(box, 2)
-                }
+                openLast = !openLast
+                UiScaleHelper.setOpenLastCatalogEnabled(activity, openLast)
+                setRowToggleState(activity, openLastRow, openLast)
             }
 
+            val catModeIdx = box.childCount
             val catMode = s.optString("catalogMode", "grid")
             addSettingRow(
                 activity = activity,
@@ -629,27 +875,56 @@ object SettingsScreens {
                     catMode,
                 ) { opt ->
                     UiScaleHelper.setGlobalCatalogModeFromSettings(activity, opt.value)
-                    savePatch(3) { put("catalogMode", opt.value) }
+                    savePatch(catModeIdx) { put("catalogMode", opt.value) }
                 }
             }
 
-            val tzOffset = s.optInt("timezoneOffset", 0)
-            val tzStr = activity.getString(R.string.settings_hours_fmt, if (tzOffset >= 0) "+$tzOffset" else tzOffset.toString())
-            addSettingRow(
+            var tzOffset = s.optInt("timezoneOffset", 0)
+            var tzMode = UiScaleHelper.getTimezoneMode(activity, tzOffset)
+            fun formatTzDisplay(mode: String, off: Int): String {
+                return if (mode == "auto") {
+                    "${activity.getString(R.string.common_auto)} (${UiScaleHelper.formatUtcLabel(UiScaleHelper.deviceUtcOffsetHours())})"
+                } else {
+                    UiScaleHelper.formatUtcLabel(off)
+                }
+            }
+            lateinit var tzRow: View
+            tzRow = addSettingRow(
                 activity = activity,
                 box = box,
                 title = activity.getString(R.string.settings_timezone),
-                value = tzStr,
+                subtitle = activity.getString(R.string.settings_timezone_desc),
+                value = formatTzDisplay(tzMode, tzOffset),
             ) {
-                val opts = (-12..14).map { v ->
-                    val lbl = activity.getString(R.string.settings_hours_fmt, if (v >= 0) "+$v" else v.toString())
-                    FocusTrapDialog.Option(v.toString(), lbl)
+                val devOff = UiScaleHelper.deviceUtcOffsetHours()
+                val opts = mutableListOf(
+                    FocusTrapDialog.Option("auto", "${activity.getString(R.string.common_auto)} (${UiScaleHelper.formatUtcLabel(devOff)})"),
+                )
+                for (v in -12..14) {
+                    opts.add(FocusTrapDialog.Option(v.toString(), UiScaleHelper.formatUtcLabel(v)))
                 }
-                FocusTrapDialog.showSelect(activity, activity.getString(R.string.settings_timezone), opts, tzOffset.toString()) { opt ->
-                    savePatch(4) { put("timezoneOffset", opt.value.toIntOrNull() ?: 0) }
+                val currentSelection = if (tzMode == "auto") "auto" else tzOffset.toString()
+                FocusTrapDialog.showSelect(activity, activity.getString(R.string.settings_timezone), opts, currentSelection) { opt ->
+                    if (opt.value == "auto") {
+                        tzMode = "auto"
+                        tzOffset = 0
+                        UiScaleHelper.setTimezoneMode(activity, "auto")
+                    } else {
+                        tzMode = "manual"
+                        tzOffset = opt.value.toIntOrNull() ?: 0
+                        UiScaleHelper.setTimezoneMode(activity, "manual")
+                    }
+                    setRowValueText(tzRow, formatTzDisplay(tzMode, tzOffset))
+                    UiIcons.focusViewWhenReady(tzRow)
+                    s.put("timezoneOffset", tzOffset)
+                    scope.launch {
+                        CoreBridge.call("settings.save", s)
+                        onSettingsChanged()
+                    }
                 }
             }
 
+            val epgUrlIdx = box.childCount
             val epgUrl = s.optString("epgUrl", "")
             addSettingRow(
                 activity = activity,
@@ -658,7 +933,7 @@ object SettingsScreens {
                 value = summarizeEpgUrls(epgUrl),
             ) {
                 FocusTrapDialog.showInput(activity, activity.getString(R.string.settings_epg_url), epgUrl, multiline = true) { v ->
-                    savePatch(5) { put("epgUrl", v.trim()) }
+                    savePatch(epgUrlIdx) { put("epgUrl", v.trim()) }
                 }
             }
 
@@ -686,6 +961,7 @@ object SettingsScreens {
             ThemeEngine.applyFromSettings(activeSkinId, customJson)
             if (com.sergplayer.lite.tv.TvChannelManager.isSupported(activity)) {
                 val enabledCount = com.sergplayer.lite.tv.TvChannelManager.getEnabledRowIds(activity).size
+                val tvChRowIdx = box.childCount
                 addSettingRow(
                     activity = activity,
                     box = box,
@@ -694,11 +970,12 @@ object SettingsScreens {
                     value = activity.getString(R.string.tv_channels_count, enabledCount),
                 ) {
                     showTvChannelsDialog(activity, scope) {
-                        renderUiTab(activity, scope, box, true, onUpFromFirst, focusFirst, onUiScaleChanged, onSettingsChanged)
+                        renderUiTab(activity, scope, scroll, box, false, tvChRowIdx, onUpFromFirst, focusFirst, onUiScaleChanged, onLanguageChanged, onPickLocalFile, onSettingsChanged)
                     }
                 }
             }
 
+            val skinRowIdx = box.childCount
             val allSkins = ThemeEngine.allSkins()
             val activeSkinName = allSkins.firstOrNull { it.id == activeSkinId }?.name ?: activeSkinId
 
@@ -710,10 +987,11 @@ object SettingsScreens {
             ) {
                 val opts = allSkins.map { FocusTrapDialog.Option(it.id, it.name) }
                 FocusTrapDialog.showSelect(activity, activity.getString(R.string.settings_skin), opts, activeSkinId) { opt ->
-                    savePatch(7) { put("skin", opt.value) }
+                    savePatch(skinRowIdx) { put("skin", opt.value) }
                 }
             }
 
+            val skinImportRowIdx = box.childCount
             addSettingRow(
                 activity = activity,
                 box = box,
@@ -747,7 +1025,7 @@ object SettingsScreens {
                                 activity.getString(R.string.settings_skin_imported, newSkin.optString("name")),
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            savePatch(5) {
+                            savePatch(skinImportRowIdx) {
                                 put("customSkinsJson", filtered.toString())
                                 put("skin", newSkin.optString("id"))
                             }
@@ -758,6 +1036,7 @@ object SettingsScreens {
 
             val customList = ThemeEngine.customSkinsRaw()
             if (customList.isNotEmpty()) {
+                val skinDeleteRowIdx = box.childCount
                 addSettingRow(
                     activity = activity,
                     box = box,
@@ -773,7 +1052,7 @@ object SettingsScreens {
                             val ex = arr.optJSONObject(i) ?: continue
                             if (ex.optString("id") != picked.value) filtered.put(ex)
                         }
-                        savePatch(5) {
+                        savePatch(skinDeleteRowIdx.coerceAtMost(skinRowIdx + 1)) {
                             put("customSkinsJson", filtered.toString())
                             if (activeSkinId == picked.value) put("skin", "default")
                         }
@@ -804,7 +1083,7 @@ object SettingsScreens {
                     isFocusableInTouchMode = false
                     setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
                     setOnClickListener {
-                        savePatch(5) { put("skin", sk.id) }
+                        savePatch(skinRowIdx) { put("skin", sk.id) }
                     }
                 }
                 val swatch = View(activity).apply {
@@ -853,7 +1132,11 @@ object SettingsScreens {
             }
             box.addView(skinGrid)
 
-            if (focusContent) focusFirst()
+            if (focusRowIndex >= 0) {
+                restoreFocusAndScroll(scroll, box, focusRowIndex, savedScrollY)
+            } else if (focusContent) {
+                focusFirst()
+            }
         }
     }
 
@@ -869,6 +1152,7 @@ object SettingsScreens {
         focusFirst: () -> Unit,
         onOpenDiag: () -> Unit,
         onUiScaleChanged: (Int) -> Unit,
+        onLanguageChanged: () -> Unit,
         onSettingsChanged: () -> Unit,
     ) {
         val curVer = AppUpdater.currentVersionName(activity)
@@ -967,12 +1251,17 @@ object SettingsScreens {
                 activity.getString(R.string.common_cancel),
                 onPositive = {
                     val prevScale = UiScaleHelper.getUiScale(activity)
+                    val prevLang = LanguageManager.resolveActiveMeta(activity).code
                     UiScaleHelper.resetAll(activity)
+                    LanguageManager.resetToAuto(activity)
+                    val nextLang = LanguageManager.resolveActiveMeta(activity).code
                     scope.launch {
-                        CoreBridge.call("settings.save", JSONObject())
+                        CoreBridge.call("settings.save", JSONObject().put("language", nextLang))
                         onSettingsChanged()
                         if (prevScale != 100) {
                             onUiScaleChanged(100)
+                        } else if (prevLang != nextLang) {
+                            onLanguageChanged()
                         } else {
                             Toast.makeText(activity, activity.getString(R.string.common_ok), Toast.LENGTH_SHORT).show()
                         }
@@ -1081,6 +1370,19 @@ object SettingsScreens {
         }
     }
 
+    private fun toggleIndicatorText(activity: Activity, enabled: Boolean): String =
+        "● ${activity.getString(if (enabled) R.string.common_enabled else R.string.common_disabled)}"
+
+    private fun toggleIndicatorColor(enabled: Boolean): Int =
+        if (enabled) ThemeEngine.tokens.ok else ThemeEngine.tokens.danger
+
+    private fun setRowToggleState(activity: Activity, row: View, enabled: Boolean) {
+        (row.tag as? TextView)?.apply {
+            text = toggleIndicatorText(activity, enabled)
+            setTextColor(toggleIndicatorColor(enabled))
+        }
+    }
+
     /**
      * Two-column setting row: parameter title (+ optional subtitle) strictly at START of row,
      * current value (+ optional chevron) strictly at END of row.
@@ -1092,6 +1394,7 @@ object SettingsScreens {
         value: String,
         subtitle: String = "",
         dangerValue: Boolean = false,
+        valueColorOverride: Int? = null,
         showChevron: Boolean = true,
         isFirst: Boolean = false,
         onUpFromFirst: (() -> Unit)? = null,
@@ -1154,7 +1457,7 @@ object SettingsScreens {
         }
         val valueTv = TextView(activity).apply {
             text = value
-            setTextColor(if (dangerValue) t.danger else t.accent)
+            setTextColor(valueColorOverride ?: if (dangerValue) t.danger else t.accent)
             typeface = ThemeEngine.typeface(bold = true)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             gravity = Gravity.END
@@ -1172,6 +1475,7 @@ object SettingsScreens {
             )
         }
 
+        row.tag = valueTv
         row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(rightRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1180,10 +1484,21 @@ object SettingsScreens {
         return row
     }
 
-    private fun focusRowAt(box: LinearLayout, index: Int) {
+    private fun setRowValueText(row: View, text: String) {
+        (row.tag as? TextView)?.text = text
+    }
+
+    private fun restoreFocusAndScroll(scroll: ScrollView, box: LinearLayout, index: Int, savedScrollY: Int) {
         if (box.childCount <= 0) return
         val target = box.getChildAt(index.coerceIn(0, box.childCount - 1)) ?: return
-        UiIcons.focusViewWhenReady(target)
+        scroll.scrollTo(0, savedScrollY)
+        target.requestFocus()
+        scroll.post {
+            scroll.scrollTo(0, savedScrollY)
+            if (target.isAttachedToWindow) {
+                target.requestFocus()
+            }
+        }
     }
 
     private fun summarizeEpgUrls(raw: String): String {

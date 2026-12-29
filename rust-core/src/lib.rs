@@ -724,9 +724,9 @@ impl AppCore {
                 if urls.is_empty() {
                     return Err("Не указан URL EPG".into());
                 }
-                self.db.clear_epg()?;
                 let mut total_ch = 0usize;
                 let mut total_pr = 0usize;
+                let mut cleared = false;
                 let tmp_path = self.cache_dir.join("epg_download.tmp");
                 for u in &urls {
                     if self
@@ -734,6 +734,10 @@ impl AppCore {
                         .block_on(self.net.download_to_file(u, &tmp_path, 45_000, 80 * 1024 * 1024))
                         .is_ok()
                     {
+                        if !cleared {
+                            self.db.clear_epg()?;
+                            cleared = true;
+                        }
                         if let Ok((c, pr)) = epg::ingest_xmltv_file(&self.db, &tmp_path) {
                             total_ch += c;
                             total_pr += pr;
@@ -741,8 +745,10 @@ impl AppCore {
                         let _ = std::fs::remove_file(&tmp_path);
                     }
                 }
-                let _ = self.db.set_kv_setting("epg_loaded_at", &now_unix().to_string());
-                let _ = self.db.set_kv_setting("epg_stage", "2");
+                if total_ch > 0 || total_pr > 0 {
+                    let _ = self.db.set_kv_setting("epg_loaded_at", &now_unix().to_string());
+                    let _ = self.db.set_kv_setting("epg_stage", "2");
+                }
                 Ok(json!({ "channels": total_ch, "programs": total_pr }))
             }
             "epg.ensureLoaded" => {
@@ -788,16 +794,17 @@ impl AppCore {
                 let mut added_ch = 0usize;
                 let mut added_pr = 0usize;
                 if stage <= 1 {
-                    if !is_fresh {
-                        let _ = self.db.clear_epg();
-                    }
                     // Stage 1: fast primary feed (e.g. epg2.xml ~9 MB with icons + programmes)
+                    // Download FIRST so a network failure never wipes existing cached EPG.
                     if let Some(first) = urls.first() {
                         if self
                             .rt
                             .block_on(self.net.download_to_file(first, &tmp_path, 30_000, 40 * 1024 * 1024))
                             .is_ok()
                         {
+                            if !is_fresh {
+                                let _ = self.db.clear_epg();
+                            }
                             if let Ok((c, pr)) = epg::ingest_xmltv_file(&self.db, &tmp_path) {
                                 added_ch += c;
                                 added_pr += pr;
@@ -831,8 +838,10 @@ impl AppCore {
                             let _ = std::fs::remove_file(&tmp_path);
                         }
                     }
-                    let _ = self.db.set_kv_setting("epg_loaded_at", &now.to_string());
-                    let _ = self.db.set_kv_setting("epg_stage", "2");
+                    if added_ch > 0 || added_pr > 0 {
+                        let _ = self.db.set_kv_setting("epg_loaded_at", &now.to_string());
+                        let _ = self.db.set_kv_setting("epg_stage", "2");
+                    }
                     let (c, pr) = self.db.epg_stats();
                     Ok(json!({ "channels": c, "programs": pr, "hasMore": false, "added": added_pr }))
                 }

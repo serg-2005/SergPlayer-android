@@ -2608,13 +2608,14 @@ dependencies = [
 
 [[package]]
 name = "seedpipe-discovery"
-version = "1.5.2"
+version = "1.7.0"
 dependencies = [
  "futures",
  "librqbit-core",
  "librqbit-dht",
  "librqbit-dualstack-sockets",
  "librqbit-tracker-comms",
+ "network-interface",
  "reqwest",
  "rustls",
  "seedpipe-wire",
@@ -2628,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "seedpipe-engine"
-version = "1.5.2"
+version = "1.7.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2655,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "seedpipe-httpd"
-version = "1.5.2"
+version = "1.7.0"
 dependencies = [
  "axum",
  "futures",
@@ -2679,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "seedpipe-sched"
-version = "1.5.2"
+version = "1.7.0"
 dependencies = [
  "seedpipe-types",
  "smallvec",
@@ -2687,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "seedpipe-store"
-version = "1.5.2"
+version = "1.7.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2701,11 +2702,11 @@ dependencies = [
 
 [[package]]
 name = "seedpipe-types"
-version = "1.5.2"
+version = "1.7.0"
 
 [[package]]
 name = "seedpipe-wire"
-version = "1.5.2"
+version = "1.7.0"
 dependencies = [
  "dontfrag",
  "futures",
@@ -2850,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "sergcore"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "android_logger",
  "axum",

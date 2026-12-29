@@ -1,8 +1,10 @@
 //! Embedded Seedpipe torrent engine + localhost HTTP Range streaming & `/relay`
 //! endpoint on a single loopback socket (`127.0.0.1:7373..=7380` or ephemeral).
 
+use crate::edge_proxy::EdgeProxyManager;
 use crate::models::{TorrentFileInfo, TorrentStatusInfo};
 use crate::net::NetClient;
+use ring::rand::{SecureRandom, SystemRandom};
 use axum::{
     Router,
     body::Body,
@@ -17,6 +19,7 @@ use seedpipe_wire::Id20;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -37,9 +40,27 @@ pub struct SeedpipeController {
 
 struct RunningSeedpipe {
     port: u16,
+    relay_token: String,
     engine: Engine,
     cache_cap_bytes: u64,
     stop_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+struct RelayState {
+    net: NetClient,
+    token: String,
+    port: u16,
+}
+
+fn generate_relay_token() -> String {
+    let mut buf = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut buf).is_err() {
+        let now = crate::models::now_millis();
+        buf[..8].copy_from_slice(&now.to_le_bytes());
+    }
+    hex::encode(buf)
 }
 
 impl SeedpipeController {
@@ -145,10 +166,16 @@ impl SeedpipeController {
                 .map_err(|e| format!("bind seedpipe http: {e}"))?,
         };
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let relay_token = generate_relay_token();
 
+        let relay_state = RelayState {
+            net: self.net.clone(),
+            token: relay_token.clone(),
+            port,
+        };
         let relay_router = Router::new()
             .route("/relay", get(relay_handler).head(relay_handler))
-            .with_state(self.net.clone());
+            .with_state(relay_state);
 
         let app = seedpipe_httpd::router(engine.clone()).merge(relay_router);
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -163,6 +190,7 @@ impl SeedpipeController {
         if let Ok(mut g) = self.state.lock() {
             *g = Some(RunningSeedpipe {
                 port,
+                relay_token,
                 engine,
                 cache_cap_bytes: cache_bytes,
                 stop_tx: Some(stop_tx),
@@ -182,9 +210,13 @@ impl SeedpipeController {
         };
 
         let link = if link_str.starts_with("http://") || link_str.starts_with("https://") {
+            let opts = crate::net::HttpFetchOptions {
+                block_private: true,
+                ..Default::default()
+            };
             let bytes = self
                 .net
-                .fetch_bytes_raw(link_str, &crate::net::HttpFetchOptions::default())
+                .fetch_bytes_raw(link_str, &opts)
                 .await?;
             Link::Torrent(bytes)
         } else if link_str.starts_with("magnet:")
@@ -192,6 +224,7 @@ impl SeedpipeController {
         {
             let opts = crate::net::HttpFetchOptions {
                 timeout_ms: Some(6_000),
+                block_private: true,
                 ..Default::default()
             };
             match self.net.fetch_bytes_raw(&xs_url, &opts).await {
@@ -261,11 +294,25 @@ impl SeedpipeController {
             .into_iter()
             .map(|h| {
                 let st = h.status();
+                let counters = h.counters();
                 let meta = h.meta();
                 let piece_len = meta.geometry.piece_len() as u64;
                 let cache_used = (st.pieces_resident as u64).saturating_mul(piece_len);
                 let total_size: u64 = meta.files.iter().map(|f| f.len).sum();
-                let down_bps: u64 = st.streams.iter().map(|s| s.download_bps).sum();
+                // Use Seedpipe's actual per-torrent 1-second payload counters (bytes/s).
+                // Summing `st.streams[*].download_bps` was wrong because every StreamStatus holds the
+                // SAME whole-torrent smoothed rate, inflating speed by N× when N Range streams are open
+                // and reporting 0 when no HTTP reader is attached yet.
+                let down_bps: u64 = if st.asleep {
+                    0
+                } else {
+                    counters.download_bps.load(Ordering::Relaxed)
+                };
+                let up_bps: u64 = if st.asleep {
+                    0
+                } else {
+                    counters.upload_bps.load(Ordering::Relaxed)
+                };
                 let buf_pct = if st.pieces_total > 0 {
                     (st.pieces_resident as f32 / st.pieces_total as f32) * 100.0
                 } else {
@@ -282,7 +329,7 @@ impl SeedpipeController {
                         "streaming".into()
                     },
                     download_speed_bps: down_bps,
-                    upload_speed_bps: 0,
+                    upload_speed_bps: up_bps,
                     peers_connected: st.peers,
                     seeds: st.connected_seeders,
                     cache_used_bytes: cache_used.min(run.cache_cap_bytes),
@@ -328,7 +375,15 @@ impl SeedpipeController {
     /// Ensures the loopback `/relay` endpoint is running for TLS 1.3 or custom-header media.
     pub async fn relay_url(&self, target_url: &str, headers: &HashMap<String, String>) -> String {
         match self.ensure_started().await {
-            Ok(port) => NetClient::build_relay_url(port, target_url, headers),
+            Ok(port) => {
+                let token = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| r.relay_token.clone()))
+                    .unwrap_or_default();
+                NetClient::build_relay_url(port, &token, target_url, headers)
+            }
             Err(_) => target_url.to_string(),
         }
     }
@@ -338,52 +393,111 @@ impl SeedpipeController {
 struct RelayQuery {
     url: String,
     h: Option<String>,
+    t: Option<String>,
 }
 
 async fn relay_handler(
-    State(net): State<NetClient>,
+    State(st): State<RelayState>,
     req_headers: HeaderMap,
     Query(q): Query<RelayQuery>,
 ) -> Response {
+    // Defense against DNS rebinding and unauthenticated local proxy abuse
+    if let Some(host_val) = req_headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_lc = host_val.trim().to_lowercase();
+        let ok_host = host_lc == format!("127.0.0.1:{}", st.port)
+            || host_lc == format!("localhost:{}", st.port)
+            || host_lc == "127.0.0.1"
+            || host_lc == "localhost";
+        if !ok_host {
+            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        }
+    }
+    let provided = q.t.as_deref().unwrap_or("");
+    if st.token.is_empty() || provided.len() != st.token.len() || provided.as_bytes() != st.token.as_bytes() {
+        return (StatusCode::UNAUTHORIZED, "Invalid relay token").into_response();
+    }
     if !(q.url.starts_with("http://") || q.url.starts_with("https://")) {
         return (StatusCode::BAD_REQUEST, "Invalid target URL").into_response();
     }
-    let client = net.client();
-    let mut builder = client.get(&q.url);
-    if let Some(range) = req_headers.get(header::RANGE) {
-        builder = builder.header(header::RANGE, range.clone());
+    if EdgeProxyManager::is_private_url_or_dns(&q.url).await {
+        return (StatusCode::FORBIDDEN, "Private target blocked").into_response();
     }
-    if let Some(raw_h) = q.h
-        && let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw_h)
-    {
-        for (k, v) in map {
-            builder = builder.header(k, v);
+    let custom_headers: HashMap<String, String> = q
+        .h
+        .as_deref()
+        .and_then(|raw_h| serde_json::from_str::<HashMap<String, String>>(raw_h).ok())
+        .unwrap_or_default();
+    let origin_host = url::Url::parse(&q.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_lowercase()));
+    let client = st.net.no_redirect_client();
+    let mut cur_url = q.url.clone();
+    let mut crossed_origin = false;
+
+    for _hop in 0..6usize {
+        let mut builder = client.get(&cur_url);
+        if let Some(range) = req_headers.get(header::RANGE) {
+            builder = builder.header(header::RANGE, range.clone());
         }
-    }
-    match builder.send().await {
-        Ok(upstream) => {
-            let status =
-                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut resp_builder = Response::builder().status(status);
-            for key in [
-                header::CONTENT_TYPE,
-                header::CONTENT_LENGTH,
-                header::CONTENT_RANGE,
-                header::ACCEPT_RANGES,
-            ] {
-                if let Some(val) = upstream.headers().get(&key) {
-                    resp_builder = resp_builder.header(key, val.clone());
-                }
+        for (k, v) in &custom_headers {
+            if k.eq_ignore_ascii_case("host") {
+                continue;
             }
-            let stream = upstream.bytes_stream().map(|res| {
-                res.map_err(std::io::Error::other)
-            });
-            resp_builder
-                .body(Body::from_stream(stream))
-                .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response())
+            if crossed_origin
+                && (k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("cookie")
+                    || k.eq_ignore_ascii_case("proxy-authorization"))
+            {
+                continue;
+            }
+            builder = builder.header(k.as_str(), v.as_str());
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, format!("Relay error: {e}")).into_response(),
+        match builder.send().await {
+            Ok(upstream) => {
+                let code = upstream.status().as_u16();
+                if matches!(code, 301 | 302 | 303 | 307 | 308)
+                    && let Some(loc) = upstream.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
+                {
+                    let next_url = if let Ok(base) = url::Url::parse(upstream.url().as_str()) {
+                        base.join(loc).map(|u| u.to_string()).unwrap_or_else(|_| loc.to_string())
+                    } else {
+                        loc.to_string()
+                    };
+                    if EdgeProxyManager::is_private_url_or_dns(&next_url).await {
+                        return (StatusCode::FORBIDDEN, "Redirect to private target blocked").into_response();
+                    }
+                    let next_host = url::Url::parse(&next_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|s| s.to_lowercase()));
+                    if next_host != origin_host {
+                        crossed_origin = true;
+                    }
+                    cur_url = next_url;
+                    continue;
+                }
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+                let mut resp_builder = Response::builder().status(status);
+                for key in [
+                    header::CONTENT_TYPE,
+                    header::CONTENT_LENGTH,
+                    header::CONTENT_RANGE,
+                    header::ACCEPT_RANGES,
+                ] {
+                    if let Some(val) = upstream.headers().get(&key) {
+                        resp_builder = resp_builder.header(key, val.clone());
+                    }
+                }
+                let stream = upstream.bytes_stream().map(|res| {
+                    res.map_err(std::io::Error::other)
+                });
+                return resp_builder
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response());
+            }
+            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Relay error: {e}")).into_response(),
+        }
     }
+    (StatusCode::BAD_GATEWAY, "Too many relay redirects").into_response()
 }
 
 fn extract_magnet_xs(magnet: &str) -> Option<String> {

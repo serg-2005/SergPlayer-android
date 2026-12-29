@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import java.util.Locale
+import java.util.SimpleTimeZone
+import java.util.TimeZone
 
 /**
  * Persists and applies UI Scale (`Масштаб интерфейса`: 85% / 100% / 115% / 130%) and
@@ -25,8 +27,36 @@ object UiScaleHelper {
     private const val KEY_LAST_CAT_IS_ROOT = "last_cat_is_root"
     private const val KEY_LAST_CAT_FORCE_LIST = "last_cat_force_list"
     private const val KEY_LAST_CAT_CATEGORY_LABEL = "last_cat_category_label"
+    private const val KEY_TIMEZONE_MODE = "timezone_mode" // "auto" | "manual"
     private const val PREFIX_SCOPE_MODE = "portal_mode:"
     private var baseDensityDpi: Int = 0
+
+    fun getTimezoneMode(ctx: Context, savedOffsetHours: Int = 0): String {
+        val sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val stored = sp.getString(KEY_TIMEZONE_MODE, null)
+        if (stored == "auto" || stored == "manual") return stored
+        return if (savedOffsetHours != 0) "manual" else "auto"
+    }
+
+    fun setTimezoneMode(ctx: Context, mode: String) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TIMEZONE_MODE, if (mode == "manual") "manual" else "auto")
+            .apply()
+    }
+
+    fun deviceUtcOffsetHours(): Int =
+        TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 3_600_000
+
+    fun formatUtcLabel(offsetHours: Int): String =
+        if (offsetHours >= 0) "UTC+$offsetHours" else "UTC$offsetHours"
+
+    fun resolveTimeZone(ctx: Context, offsetHours: Int): TimeZone {
+        val mode = getTimezoneMode(ctx, offsetHours)
+        if (mode == "auto") return TimeZone.getDefault()
+        val clamped = offsetHours.coerceIn(-12, 14)
+        return SimpleTimeZone(clamped * 3_600_000, formatUtcLabel(clamped))
+    }
 
     data class LastCatalog(
         val url: String,
@@ -213,12 +243,6 @@ object UiScaleHelper {
         val cfg = Configuration(rawCfg)
         cfg.fontScale = factor
         cfg.densityDpi = targetDpi
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            base.createConfigurationContext(cfg)
-        } else {
-            @Suppress("DEPRECATION")
-            base.resources.updateConfiguration(cfg, base.resources.displayMetrics)
-            base
-        }
+        return LanguageManager.wrapContextWithConfig(base, cfg)
     }
 }

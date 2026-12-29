@@ -8,6 +8,8 @@ use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
 const BATCH_SIZE: usize = 1000;
+/// Cap decompressed XMLTV stream to prevent gzip-bomb OOM/disk exhaustion.
+const MAX_XMLTV_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 /// Keep programmes from 6 hours ago to 36 hours ahead (matches webOS epg-stream.ts).
 const EPG_LOOKBACK_SEC: i64 = 6 * 3600;
 const EPG_LOOKAHEAD_SEC: i64 = 36 * 3600;
@@ -18,11 +20,14 @@ pub fn ingest_xmltv_bytes(db: &Database, bytes: &[u8]) -> Result<(usize, usize),
     let window = Some((now - EPG_LOOKBACK_SEC, now + EPG_LOOKAHEAD_SEC));
     let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
     if is_gzip {
-        let dec = GzDecoder::new(Cursor::new(bytes));
+        let dec = GzDecoder::new(Cursor::new(bytes)).take(MAX_XMLTV_UNCOMPRESSED_BYTES);
         let reader = BufReader::with_capacity(64 * 1024, dec);
         ingest_xmltv_reader(db, reader, window)
     } else {
-        let reader = BufReader::with_capacity(64 * 1024, Cursor::new(bytes));
+        let reader = BufReader::with_capacity(
+            64 * 1024,
+            Cursor::new(bytes).take(MAX_XMLTV_UNCOMPRESSED_BYTES),
+        );
         ingest_xmltv_reader(db, reader, window)
     }
 }
@@ -39,11 +44,12 @@ pub fn ingest_xmltv_file(db: &Database, path: &Path) -> Result<(usize, usize), S
     let f = File::open(path).map_err(|e| format!("open epg tmp: {e}"))?;
     let is_gzip = magic[0] == 0x1f && magic[1] == 0x8b;
     if is_gzip {
-        let dec = GzDecoder::new(BufReader::with_capacity(64 * 1024, f));
+        let dec = GzDecoder::new(BufReader::with_capacity(64 * 1024, f))
+            .take(MAX_XMLTV_UNCOMPRESSED_BYTES);
         let reader = BufReader::with_capacity(64 * 1024, dec);
         ingest_xmltv_reader(db, reader, window)
     } else {
-        let reader = BufReader::with_capacity(64 * 1024, f);
+        let reader = BufReader::with_capacity(64 * 1024, f.take(MAX_XMLTV_UNCOMPRESSED_BYTES));
         ingest_xmltv_reader(db, reader, window)
     }
 }
@@ -192,27 +198,50 @@ pub fn ingest_xmltv_reader<R: BufRead>(
 }
 
 /// Parses XMLTV timestamps like `20261224183000 +0300` into Unix epoch seconds.
+/// Strictly operates on verified ASCII digit bytes so malformed / non-ASCII input can never panic.
 pub fn parse_xmltv_time(raw: &str) -> i64 {
-    let s = raw.trim();
-    if s.len() < 14 {
+    fn parse_ascii_digits(b: &[u8]) -> Option<i64> {
+        if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut acc: i64 = 0;
+        for &c in b {
+            acc = acc * 10 + (c - b'0') as i64;
+        }
+        Some(acc)
+    }
+
+    let b = raw.trim().as_bytes();
+    if b.len() < 14 {
         return 0;
     }
-    let y: i64 = s[0..4].parse().unwrap_or(1970);
-    let mo: i64 = s[4..6].parse().unwrap_or(1);
-    let d: i64 = s[6..8].parse().unwrap_or(1);
-    let h: i64 = s[8..10].parse().unwrap_or(0);
-    let mi: i64 = s[10..12].parse().unwrap_or(0);
-    let sec: i64 = s[12..14].parse().unwrap_or(0);
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) = (
+        parse_ascii_digits(&b[0..4]),
+        parse_ascii_digits(&b[4..6]),
+        parse_ascii_digits(&b[6..8]),
+        parse_ascii_digits(&b[8..10]),
+        parse_ascii_digits(&b[10..12]),
+        parse_ascii_digits(&b[12..14]),
+    ) else {
+        return 0;
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return 0;
+    }
     let days = days_from_civil(y, mo, d);
     let mut ts = days * 86_400 + h * 3600 + mi * 60 + sec;
 
-    if let Some(tz_pos) = s[14..].find(['+', '-']) {
-        let tz = &s[14 + tz_pos..];
+    let tail = &b[14..];
+    if let Some(tz_pos) = tail.iter().position(|&c| c == b'+' || c == b'-') {
+        let tz = &tail[tz_pos..];
         if tz.len() >= 5 {
-            let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
-            let tzh: i64 = tz[1..3].parse().unwrap_or(0);
-            let tzm: i64 = tz[3..5].parse().unwrap_or(0);
-            ts -= sign * (tzh * 3600 + tzm * 60);
+            let sign = if tz[0] == b'-' { -1i64 } else { 1i64 };
+            if let (Some(tzh), Some(tzm)) = (
+                parse_ascii_digits(&tz[1..3]),
+                parse_ascii_digits(&tz[3..5]),
+            ) {
+                ts -= sign * (tzh * 3600 + tzm * 60);
+            }
         }
     }
     ts
@@ -261,5 +290,13 @@ mod tests {
         assert_eq!(entry.icon, "http://x/1.png");
         assert_eq!(entry.programs.len(), 1);
         assert_eq!(entry.programs[0].title, "Новости");
+    }
+
+    #[test]
+    fn parse_xmltv_time_handles_non_ascii_without_panic() {
+        assert_eq!(parse_xmltv_time("2026г12м24д18ч00 +0300"), 0);
+        assert_eq!(parse_xmltv_time("🎉🎊🎈🎁🎂🎃🎄🎅🎆🎇"), 0);
+        assert_eq!(parse_xmltv_time("20261224180000 +03юю"), parse_xmltv_time("20261224180000 +0000"));
+        assert!(parse_xmltv_time("20261224180000 +0300") < parse_xmltv_time("20261224180000 +0000"));
     }
 }

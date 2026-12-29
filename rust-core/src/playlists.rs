@@ -637,34 +637,41 @@ fn split_extinf_comma(rest: &str) -> (&str, &str) {
 }
 
 /// Extract attribute value supporting double quotes, single quotes, and unquoted tokens.
+/// Scans ASCII attribute names directly on UTF-8 bytes so multi-byte characters (e.g. `İ`, Cyrillic)
+/// never cause byte-offset drift or panics.
 fn extract_attr(head: &str, key: &str) -> Option<String> {
-    let lower = head.to_lowercase();
-    let needle = format!("{}=", key.to_lowercase());
-    let mut offset = 0;
-    while let Some(pos) = lower[offset..].find(&needle) {
-        let abs = offset + pos;
-        let boundary_ok = abs == 0
-            || lower.as_bytes()[abs - 1].is_ascii_whitespace()
-            || matches!(lower.as_bytes()[abs - 1], b',' | b':');
-        let start = abs + needle.len();
-        if boundary_ok && start < head.len() {
-            let rest = &head[start..];
-            if let Some(after_q) = rest.strip_prefix('"') {
-                if let Some(end) = after_q.find('"') {
-                    return Some(after_q[..end].trim().to_string());
+    let needle_bytes = format!("{}=", key).into_bytes();
+    let hb = head.as_bytes();
+    if needle_bytes.is_empty() || hb.len() < needle_bytes.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + needle_bytes.len() <= hb.len() {
+        let boundary_ok =
+            i == 0 || hb[i - 1].is_ascii_whitespace() || matches!(hb[i - 1], b',' | b':');
+        if boundary_ok && hb[i..i + needle_bytes.len()].eq_ignore_ascii_case(&needle_bytes) {
+            let start = i + needle_bytes.len();
+            if start < hb.len() && head.is_char_boundary(start) {
+                let rest = &head[start..];
+                if let Some(after_q) = rest.strip_prefix('"') {
+                    if let Some(end) = after_q.find('"') {
+                        return Some(after_q[..end].trim().to_string());
+                    }
+                } else if let Some(after_q) = rest.strip_prefix('\'') {
+                    if let Some(end) = after_q.find('\'') {
+                        return Some(after_q[..end].trim().to_string());
+                    }
+                } else {
+                    let end = rest
+                        .find(|c: char| c.is_whitespace() || c == ',')
+                        .unwrap_or(rest.len());
+                    return Some(rest[..end].trim().to_string());
                 }
-            } else if let Some(after_q) = rest.strip_prefix('\'') {
-                if let Some(end) = after_q.find('\'') {
-                    return Some(after_q[..end].trim().to_string());
-                }
-            } else {
-                let end = rest
-                    .find(|c: char| c.is_whitespace() || c == ',')
-                    .unwrap_or(rest.len());
-                return Some(rest[..end].trim().to_string());
             }
+            i = start;
+            continue;
         }
-        offset = start;
+        i += 1;
     }
     None
 }

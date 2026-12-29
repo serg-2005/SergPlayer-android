@@ -107,11 +107,8 @@ object TvScreen {
         var epgMap: Map<String, JSONArray> = emptyMap()
         var epgIconMap: Map<String, String> = emptyMap()
 
-        val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
-            if (timezoneOffset != 0) {
-                val sign = if (timezoneOffset >= 0) "+" else "-"
-                timeZone = TimeZone.getTimeZone("GMT$sign${kotlin.math.abs(timezoneOffset)}")
-            }
+        val timeFmt = SimpleDateFormat("HH:mm", LanguageManager.activeLocale(activity)).apply {
+            timeZone = UiScaleHelper.resolveTimeZone(activity, timezoneOffset)
         }
 
         fun filteredChannels(): List<UiMediaItem> = when {

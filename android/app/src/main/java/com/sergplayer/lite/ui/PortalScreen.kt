@@ -110,6 +110,7 @@ object PortalScreen {
         ) -> Unit = { _, _, _, _, _, _, _ -> },
         val onOpenSimilarCard: (UiMediaItem) -> Unit = {},
         val onNavigateUrl: (url: String, title: String, replace: Boolean) -> Unit = { _, _, _ -> },
+        val onPlayTrailers: (List<com.sergplayer.lite.player.ResolvedTrailer>, UiMediaItem?) -> Unit = { _, _ -> },
     )
 
     class ExternalController {
@@ -153,6 +154,8 @@ object PortalScreen {
         var lastFocusIdx = cfg.initialFocusIndex
         var bgStatusText = ""
         var searchingMore = false
+        var searchingTrailer = false
+        var trailerJob: kotlinx.coroutines.Job? = null
         var loadingMorePage = false
         var loadingSimilar = false
         var similarNextYear = Calendar.getInstance().get(Calendar.YEAR)
@@ -1074,6 +1077,69 @@ object PortalScreen {
                     marginEnd = dp(activity, 6)
                 })
             }
+            if (hasStaticCard && showDetailPanel) {
+                val btnTrailer = UiIcons.makeToolbarButton(
+                    activity,
+                    label = activity.getString(if (searchingTrailer) R.string.portal_trailer_searching else R.string.portal_trailer),
+                    iconRes = R.drawable.ic_ui_trailer,
+                    heightDp = UiIcons.HEIGHT_ROW2_DP,
+                    padHdp = 10,
+                    textSizeSp = 12f,
+                )
+                btnTrailer.setOnClickListener {
+                    if (searchingTrailer) return@setOnClickListener
+                    val meta = cardMeta ?: selectedItem
+                    val qTitle = meta?.cleanTitle?.ifBlank { cfg.title } ?: cfg.title
+                    if (qTitle.isBlank()) {
+                        Toast.makeText(activity, activity.getString(R.string.portal_trailer_not_found), Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    val qOrig = meta?.origTitle?.ifBlank { cfg.card?.query?.optString("origTitle", "").orEmpty() }.orEmpty()
+                    val qYear = meta?.year?.ifBlank { cfg.card?.query?.optString("year", "").orEmpty() }.orEmpty()
+                    val qKind = cfg.card?.query?.optString("kind", "").orEmpty().ifBlank { meta?.kind.orEmpty() }
+                    val qPoster = meta?.logo?.ifBlank { cfg.pagePoster } ?: cfg.pagePoster
+
+                    searchingTrailer = true
+                    UiIcons.setButtonLabel(btnTrailer, activity.getString(R.string.portal_trailer_searching))
+                    btnTrailer.alpha = 0.72f
+
+                    trailerJob?.cancel()
+                    trailerJob = scope.launch {
+                        try {
+                            val trailers = com.sergplayer.lite.player.TrailerService.resolveTrailersForCard(
+                                com.sergplayer.lite.player.TrailerQuery(
+                                    title = qTitle,
+                                    origTitle = qOrig,
+                                    year = qYear,
+                                    kind = qKind,
+                                    poster = qPoster,
+                                ),
+                            )
+                            if (!root.isAttachedToWindow) return@launch
+                            if (trailers.isEmpty()) {
+                                Toast.makeText(activity, activity.getString(R.string.portal_trailer_not_found), Toast.LENGTH_SHORT).show()
+                            } else {
+                                cb.onPlayTrailers(trailers, meta)
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            if (root.isAttachedToWindow) {
+                                Toast.makeText(activity, activity.getString(R.string.portal_trailer_not_found), Toast.LENGTH_SHORT).show()
+                            }
+                        } finally {
+                            searchingTrailer = false
+                            if (root.isAttachedToWindow) {
+                                UiIcons.setButtonLabel(btnTrailer, activity.getString(R.string.portal_trailer))
+                                btnTrailer.alpha = 1f
+                            }
+                        }
+                    }
+                }
+                leftControlsRow.addView(btnTrailer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, UiIcons.HEIGHT_ROW2_DP)).apply {
+                    marginEnd = dp(activity, 6)
+                })
+            }
             for (ctrl in cfg.controls.filter { it.type == "select" && it.values.isNotEmpty() }) {
                 val curLbl = ctrl.values.firstOrNull { it.value == ctrl.value }?.label ?: ctrl.value
                 val btnCtrl = UiIcons.makeToolbarButton(
@@ -1383,14 +1449,27 @@ object PortalScreen {
                         dp.setTimezoneOffset(cfg.timezoneOffset)
                         dp.applyScales(descFont, posterScale)
                         if (hasStaticCard) {
-                            dp.bind(
-                                cardMeta,
-                                cfg.title,
-                                cfg.pageDescription,
-                                cfg.pagePoster,
-                                staticMeta = true,
-                                releaseInfo = releaseInfoFor(selectedItem),
-                            )
+                            val initUseReleaseMeta = selectedItem?.let { it.keepTorrentMeta && (it.logo.isNotEmpty() || it.description.length >= 40) } == true
+                            if (initUseReleaseMeta && selectedItem != null) {
+                                wasShowingSimilar = true
+                                dp.bind(
+                                    selectedItem,
+                                    selectedItem!!.cleanTitle,
+                                    selectedItem!!.description,
+                                    selectedItem!!.logo,
+                                    staticMeta = false,
+                                    releaseInfo = releaseInfoFor(selectedItem),
+                                )
+                            } else {
+                                dp.bind(
+                                    cardMeta,
+                                    cfg.title,
+                                    cfg.pageDescription,
+                                    cfg.pagePoster,
+                                    staticMeta = true,
+                                    releaseInfo = releaseInfoFor(selectedItem),
+                                )
+                            }
                         } else {
                             dp.bind(selectedItem, cfg.title, cfg.pageDescription, cfg.pagePoster)
                         }
@@ -1619,6 +1698,15 @@ object PortalScreen {
                 refreshDataInPlace()
             }
         }
+
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                trailerJob?.cancel()
+                trailerJob = null
+                searchingTrailer = false
+            }
+        })
 
         return root
     }
@@ -1896,11 +1984,8 @@ object PortalScreen {
         private val onLongClick: (UiMediaItem) -> Unit,
     ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
-        private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
-            if (timezoneOffset != 0) {
-                val sign = if (timezoneOffset >= 0) "+" else "-"
-                timeZone = TimeZone.getTimeZone("GMT$sign${kotlin.math.abs(timezoneOffset)}")
-            }
+        private val timeFmt = SimpleDateFormat("HH:mm", LanguageManager.activeLocale(com.sergplayer.lite.SergApp.instance)).apply {
+            timeZone = UiScaleHelper.resolveTimeZone(com.sergplayer.lite.SergApp.instance, timezoneOffset)
         }
 
         fun updateRows(newRows: List<Pair<UiMediaItem, Boolean>>) {

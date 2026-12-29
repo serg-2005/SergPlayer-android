@@ -15,7 +15,9 @@ const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 #[derive(Clone)]
 pub struct NetClient {
     base_client: reqwest::Client,
+    no_redirect_base_client: reqwest::Client,
     proxy_cache: Arc<Mutex<(String, reqwest::Client)>>,
+    no_redirect_proxy_cache: Arc<Mutex<(String, reqwest::Client)>>,
     edge: EdgeProxyManager,
     mirrors: MirrorManager,
     poster_dir: PathBuf,
@@ -41,6 +43,8 @@ pub struct HttpFetchOptions {
     pub skip_mirrors: bool,
     pub max_bytes: Option<usize>,
     pub charset: Option<String>,
+    /// Block SSRF targets (loopback, metadata 169.254.169.254, private LAN unless explicitly whitelisted).
+    pub block_private: bool,
 }
 
 impl NetClient {
@@ -49,15 +53,24 @@ impl NetClient {
         let poster_dir = cache_dir.join("posters");
         std::fs::create_dir_all(&poster_dir).ok();
         let base_client = build_client(None, 25);
+        let no_redirect_base_client =
+            build_client_with_redirect(None, 25, reqwest::redirect::Policy::none());
         let init_proxy = edge.get_config().http_socks_proxy;
         let active_client = if init_proxy.is_empty() {
             base_client.clone()
         } else {
             build_client(Some(&init_proxy), 25)
         };
+        let active_nr_client = if init_proxy.is_empty() {
+            no_redirect_base_client.clone()
+        } else {
+            build_client_with_redirect(Some(&init_proxy), 25, reqwest::redirect::Policy::none())
+        };
         Self {
             base_client,
-            proxy_cache: Arc::new(Mutex::new((init_proxy, active_client))),
+            no_redirect_base_client,
+            proxy_cache: Arc::new(Mutex::new((init_proxy.clone(), active_client))),
+            no_redirect_proxy_cache: Arc::new(Mutex::new((init_proxy, active_nr_client))),
             edge,
             mirrors,
             poster_dir,
@@ -80,6 +93,27 @@ impl NetClient {
                 self.base_client.clone()
             } else {
                 build_client(Some(desired.trim()), 25)
+            };
+        }
+        guard.1.clone()
+    }
+
+    pub(crate) fn no_redirect_client(&self) -> reqwest::Client {
+        let desired = self.edge.get_config().http_socks_proxy;
+        let mut guard = self
+            .no_redirect_proxy_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 != desired {
+            guard.0 = desired.clone();
+            guard.1 = if desired.trim().is_empty() {
+                self.no_redirect_base_client.clone()
+            } else {
+                build_client_with_redirect(
+                    Some(desired.trim()),
+                    25,
+                    reqwest::redirect::Policy::none(),
+                )
             };
         }
         guard.1.clone()
@@ -143,6 +177,9 @@ impl NetClient {
     /// (matches webOS loopback proxy JSON envelope used by `cookies: true` parsers like NNM-Club,
     /// Filmix auth/POST, and Rutor `.torrent` binary downloads, as well as global `fetch()`).
     pub async fn fetch_raw_envelope(&self, raw_url: &str, opts: &HttpFetchOptions) -> Result<RawFetchResponse, String> {
+        if opts.block_private && EdgeProxyManager::is_private_url_or_dns(raw_url).await {
+            return Err("Blocked private/local URL".to_string());
+        }
         let (candidates, mirror_edge_policy) = if opts.skip_mirrors {
             (vec![raw_url.to_string()], "inherit".to_string())
         } else {
@@ -159,12 +196,15 @@ impl NetClient {
         let method = if opts.method.is_empty() { "GET" } else { opts.method.as_str() };
         let mut last_err = String::from("Network request failed");
 
-        // 1) Custom proxy template if configured
-        if edge_cfg.mode == "custom_proxy_template" && !disable_edge_policy {
+        // 1) Custom proxy template if configured — NEVER route auth headers, cookies, POST bodies, or API keys!
+        if edge_cfg.mode == "custom_proxy_template"
+            && !disable_edge_policy
+            && !has_sensitive_auth(primary_target, method, &opts.headers, opts.body.as_deref(), opts.with_cookies)
+        {
             if let Some(primary) = candidates.first() {
                 if let Some(proxied) = EdgeProxyManager::apply_template(&edge_cfg.custom_proxy_template, primary) {
                     match self
-                        .do_single_fetch_raw(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.with_cookies)
+                        .do_single_fetch_raw(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.with_cookies, opts.block_private)
                         .await
                     {
                         Ok(r) => return Ok(r),
@@ -183,7 +223,7 @@ impl NetClient {
                     timeout_ms
                 };
                 match self
-                    .do_single_fetch_raw(cand, method, &opts.headers, opts.body.as_deref(), per_try_ms, max_bytes, None, opts.with_cookies)
+                    .do_single_fetch_raw(cand, method, &opts.headers, opts.body.as_deref(), per_try_ms, max_bytes, None, opts.with_cookies, opts.block_private)
                     .await
                 {
                     Ok(r) => return Ok(r),
@@ -215,7 +255,7 @@ impl NetClient {
                     let gw_key = gw.gateway_key.as_deref().unwrap_or(&edge_cfg.gateway_key);
                     let hop_ms = if i + 1 == ordered.len() { 10_000 } else { 4800 };
                     match self
-                        .do_single_fetch_raw(&gw_url, method, &gw_headers, opts.body.as_deref(), hop_ms, max_bytes, Some(gw_key), false)
+                        .do_single_fetch_raw(&gw_url, method, &gw_headers, opts.body.as_deref(), hop_ms, max_bytes, Some(gw_key), false, true)
                         .await
                     {
                         Ok(r) => {
@@ -239,6 +279,9 @@ impl NetClient {
     }
 
     async fn fetch_bytes_with_ct(&self, raw_url: &str, opts: &HttpFetchOptions) -> Result<(Vec<u8>, Option<String>), String> {
+        if opts.block_private && EdgeProxyManager::is_private_url_or_dns(raw_url).await {
+            return Err("Blocked private/local URL".to_string());
+        }
         let (candidates, mirror_edge_policy) = if opts.skip_mirrors {
             (vec![raw_url.to_string()], "inherit".to_string())
         } else {
@@ -261,11 +304,14 @@ impl NetClient {
 
         let mut last_err = String::from("Network request failed");
 
-        // 1) Try custom proxy template directly if user selected that mode
-        if edge_cfg.mode == "custom_proxy_template" && !disable_edge_policy {
+        // 1) Try custom proxy template directly if user selected that mode — NEVER route auth/POST/cookies/keys!
+        if edge_cfg.mode == "custom_proxy_template"
+            && !disable_edge_policy
+            && !has_sensitive_auth(primary_target, method, &opts.headers, opts.body.as_deref(), opts.with_cookies)
+        {
             if let Some(primary) = candidates.first() {
                 if let Some(proxied) = EdgeProxyManager::apply_template(&edge_cfg.custom_proxy_template, primary) {
-                    match self.do_single_fetch(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None).await {
+                    match self.do_single_fetch(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.block_private).await {
                         Ok(b) => return Ok(b),
                         Err(e) => last_err = e,
                     }
@@ -282,7 +328,7 @@ impl NetClient {
                     timeout_ms
                 };
                 match self
-                    .do_single_fetch(cand, method, &opts.headers, opts.body.as_deref(), per_try_ms, max_bytes, None)
+                    .do_single_fetch(cand, method, &opts.headers, opts.body.as_deref(), per_try_ms, max_bytes, None, opts.block_private)
                     .await
                 {
                     Ok(b) => return Ok(b),
@@ -290,7 +336,7 @@ impl NetClient {
                         // Also fail over catalog primary -> GitHub catalog mirror immediately
                         if let Some(gh) = EdgeProxyManager::catalog_mirror_url(cand) {
                             if let Ok(b) = self
-                                .do_single_fetch(&gh, method, &opts.headers, opts.body.as_deref(), per_try_ms.max(12_000), max_bytes, None)
+                                .do_single_fetch(&gh, method, &opts.headers, opts.body.as_deref(), per_try_ms.max(12_000), max_bytes, None, opts.block_private)
                                 .await
                             {
                                 return Ok(b);
@@ -336,6 +382,7 @@ impl NetClient {
                             hop_ms,
                             max_bytes,
                             Some(gw_key),
+                            true,
                         )
                         .await
                     {
@@ -365,64 +412,107 @@ impl NetClient {
         timeout_ms: u64,
         max_bytes: usize,
         gateway_key: Option<&str>,
+        block_private: bool,
     ) -> Result<(Vec<u8>, Option<String>), String> {
-        let client = self.client();
-        let mut hmap = HeaderMap::new();
-        hmap.insert(
-            reqwest::header::USER_AGENT,
-            HeaderValue::from_static(DEFAULT_UA),
-        );
-        for (k, v) in headers {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                hmap.insert(name, val);
-            }
-        }
-        if let Some(gk) = gateway_key
-            && let Ok(val) = HeaderValue::from_str(gk)
-        {
-            hmap.insert(HeaderName::from_static("x-sp-gateway-key"), val);
-        }
+        let client = self.no_redirect_client();
+        let origin_host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_lowercase()));
+        let mut cur_url = url.to_string();
+        let mut cur_method = method.to_string();
+        let mut cur_body = body.map(|s| s.to_string());
+        let mut crossed_origin = false;
 
-        let mut req = if method.eq_ignore_ascii_case("POST") {
-            let mut r = client.post(url).headers(hmap);
-            if let Some(b) = body {
-                r = r.body(b.to_string());
+        for hop in 0..8usize {
+            let mut hmap = HeaderMap::new();
+            hmap.insert(
+                reqwest::header::USER_AGENT,
+                HeaderValue::from_static(DEFAULT_UA),
+            );
+            for (k, v) in headers {
+                if hop > 0 && k.eq_ignore_ascii_case("content-type") && !cur_method.eq_ignore_ascii_case("POST") {
+                    continue;
+                }
+                if crossed_origin
+                    && (k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("cookie")
+                        || k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("dle-api-token"))
+                {
+                    continue;
+                }
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
+                    hmap.insert(name, val);
+                }
             }
-            r
-        } else if method.eq_ignore_ascii_case("HEAD") {
-            client.head(url).headers(hmap)
-        } else {
-            client.get(url).headers(hmap)
-        };
-        req = req.timeout(Duration::from_millis(timeout_ms));
+            if !crossed_origin
+                && let Some(gk) = gateway_key
+                && let Ok(val) = HeaderValue::from_str(gk)
+            {
+                hmap.insert(HeaderName::from_static("x-sp-gateway-key"), val);
+            }
 
-        let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
-                "timeout".to_string()
+            let mut req = if cur_method.eq_ignore_ascii_case("POST") {
+                let mut r = client.post(&cur_url).headers(hmap);
+                if let Some(ref b) = cur_body {
+                    r = r.body(b.clone());
+                }
+                r
+            } else if cur_method.eq_ignore_ascii_case("HEAD") {
+                client.head(&cur_url).headers(hmap)
             } else {
-                e.to_string()
+                client.get(&cur_url).headers(hmap)
+            };
+            req = req.timeout(Duration::from_millis(timeout_ms));
+
+            let resp = req.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    "timeout".to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            {
+                let next_url = if let Ok(base) = reqwest::Url::parse(resp.url().as_str()) {
+                    base.join(loc).map(|u| u.to_string()).unwrap_or_else(|_| loc.to_string())
+                } else {
+                    loc.to_string()
+                };
+                if block_private && EdgeProxyManager::is_private_url_or_dns(&next_url).await {
+                    return Err("Blocked redirect to private/local URL".to_string());
+                }
+                let next_host = reqwest::Url::parse(&next_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_lowercase()));
+                if next_host != origin_host {
+                    crossed_origin = true;
+                }
+                cur_url = next_url;
+                if matches!(status.as_u16(), 301 | 302 | 303) {
+                    cur_method = "GET".to_string();
+                    cur_body = None;
+                }
+                continue;
             }
-        })?;
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        if !status.is_success() {
-            return Err(format!("HTTP {}", status.as_u16()));
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            let bytes = read_response_limited(resp, max_bytes).await?;
+            return Ok((bytes, content_type));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("read body: {e}"))?;
-        if bytes.len() > max_bytes {
-            return Err("Response too large".to_string());
-        }
-        Ok((bytes.to_vec(), content_type))
+        Err("Too many redirects".to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -436,24 +526,20 @@ impl NetClient {
         max_bytes: usize,
         gateway_key: Option<&str>,
         collect_redirect_cookies: bool,
+        block_private: bool,
     ) -> Result<RawFetchResponse, String> {
-        let client = if collect_redirect_cookies {
-            let proxy_str = self.edge.get_config().http_socks_proxy;
-            let t_sec = self.timeout_sec.lock().map(|t| *t).unwrap_or(20);
-            build_client_with_redirect(
-                if proxy_str.trim().is_empty() { None } else { Some(proxy_str.as_str()) },
-                t_sec,
-                reqwest::redirect::Policy::none(),
-            )
-        } else {
-            self.client()
-        };
+        // Always use Policy::none() so every redirect hop is SSRF-checked and strips cross-host auth
+        let client = self.no_redirect_client();
 
+        let origin_host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_lowercase()));
         let mut cur_url = url.to_string();
         let mut cur_method = method.to_string();
         let mut cur_body = body.map(|s| s.to_string());
         let mut all_set_cookies: Vec<String> = Vec::new();
-        let max_hops = if collect_redirect_cookies { 6 } else { 1 };
+        let mut crossed_origin = false;
+        let max_hops = 6usize;
 
         for hop in 0..max_hops {
             let mut hmap = HeaderMap::new();
@@ -465,6 +551,14 @@ impl NetClient {
                 if hop > 0 && k.eq_ignore_ascii_case("content-type") && !cur_method.eq_ignore_ascii_case("POST") {
                     continue;
                 }
+                if crossed_origin
+                    && (k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("cookie")
+                        || k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("dle-api-token"))
+                {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -472,8 +566,8 @@ impl NetClient {
                     hmap.insert(name, val);
                 }
             }
-            // Merge any newly acquired cookies from previous 302 hops into Cookie header
-            if !all_set_cookies.is_empty() {
+            // Merge any newly acquired cookies from previous 302 hops into Cookie header (same-host only)
+            if collect_redirect_cookies && !crossed_origin && !all_set_cookies.is_empty() {
                 let mut pairs: Vec<String> = Vec::new();
                 if let Some(existing) = hmap.get(reqwest::header::COOKIE).and_then(|v| v.to_str().ok()) {
                     for part in existing.split(';') {
@@ -495,7 +589,8 @@ impl NetClient {
                     hmap.insert(reqwest::header::COOKIE, val);
                 }
             }
-            if let Some(gk) = gateway_key
+            if !crossed_origin
+                && let Some(gk) = gateway_key
                 && let Ok(val) = HeaderValue::from_str(gk)
             {
                 hmap.insert(HeaderName::from_static("x-sp-gateway-key"), val);
@@ -531,8 +626,7 @@ impl NetClient {
                 }
             }
 
-            if collect_redirect_cookies
-                && matches!(status, 301 | 302 | 303 | 307 | 308)
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
                 && hop + 1 < max_hops
                 && let Some(loc) = resp_headers.get("location")
             {
@@ -541,6 +635,15 @@ impl NetClient {
                 } else {
                     loc.clone()
                 };
+                if block_private && EdgeProxyManager::is_private_url_or_dns(&next_url).await {
+                    return Err("Blocked redirect to private/local URL".to_string());
+                }
+                let next_host = reqwest::Url::parse(&next_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_lowercase()));
+                if next_host != origin_host {
+                    crossed_origin = true;
+                }
                 cur_url = next_url;
                 if matches!(status, 301 | 302 | 303) {
                     cur_method = "GET".to_string();
@@ -549,15 +652,12 @@ impl NetClient {
                 continue;
             }
 
-            let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
-            if bytes.len() > max_bytes {
-                return Err("Response too large".to_string());
-            }
+            let bytes = read_response_limited(resp, max_bytes).await?;
             return Ok(RawFetchResponse {
                 status,
                 headers: resp_headers,
                 set_cookie: all_set_cookies,
-                body: bytes.to_vec(),
+                body: bytes,
                 url: final_url,
             });
         }
@@ -571,6 +671,9 @@ impl NetClient {
         }
         if trimmed.is_empty() || !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             return Err("Invalid image URL".into());
+        }
+        if EdgeProxyManager::is_private_url_or_dns(&trimmed).await {
+            return Err("Blocked private/local image URL".into());
         }
         let cache_key = format!("{:016x}", hash64(&trimmed));
         let path = self.poster_dir.join(cache_key);
@@ -671,6 +774,9 @@ impl NetClient {
         url: &str,
         opts: &HttpFetchOptions,
     ) -> Result<Vec<u8>, String> {
+        if EdgeProxyManager::is_private_url_or_dns(url).await {
+            return Err("Blocked private/local image URL".into());
+        }
         self.do_single_fetch(
             url,
             "GET",
@@ -679,6 +785,7 @@ impl NetClient {
             opts.timeout_ms.unwrap_or(7000),
             opts.max_bytes.unwrap_or(3 * 1024 * 1024),
             None,
+            true,
         )
         .await
         .map(|(b, _)| b)
@@ -722,18 +829,86 @@ impl NetClient {
         }
     }
 
-    /// Builds a localhost relay URL for media players on Android 5.0 (TLS 1.3 or custom headers).
-    pub fn build_relay_url(port: u16, target_url: &str, headers: &HashMap<String, String>) -> String {
+    /// Builds an authenticated localhost relay URL for media players on Android 5.0 (TLS 1.3 or custom headers).
+    pub fn build_relay_url(
+        port: u16,
+        token: &str,
+        target_url: &str,
+        headers: &HashMap<String, String>,
+    ) -> String {
         if port == 0 {
             return target_url.to_string();
         }
         let h_json = serde_json::to_string(headers).unwrap_or_else(|_| "{}".to_string());
         format!(
-            "http://127.0.0.1:{port}/relay?url={}&h={}",
+            "http://127.0.0.1:{port}/relay?t={}&url={}&h={}",
+            url_encode(token),
             url_encode(target_url),
             url_encode(&h_json)
         )
     }
+}
+
+/// Detects requests carrying credentials, auth tokens, cookies, or POST bodies so they are
+/// never forwarded through a third-party `custom_proxy_template`.
+fn has_sensitive_auth(
+    url: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    with_cookies: bool,
+) -> bool {
+    if with_cookies || !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return true;
+    }
+    if body.is_some_and(|b| !b.is_empty()) {
+        return true;
+    }
+    for k in headers.keys() {
+        let kl = k.to_ascii_lowercase();
+        if matches!(
+            kl.as_str(),
+            "authorization" | "cookie" | "proxy-authorization" | "dle-api-token" | "x-api-key" | "x-auth-token"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(u) = reqwest::Url::parse(url) {
+        if !u.username().is_empty() || u.password().is_some() {
+            return true;
+        }
+        for (k, _) in u.query_pairs() {
+            let kl = k.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "apikey" | "api_key" | "token" | "password" | "pass" | "secret" | "auth"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Streams response body in chunks, aborting immediately if `max_bytes` is exceeded (prevents OOM on 1 GB TV boxes).
+async fn read_response_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err("Response too large".to_string());
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes).min(256 * 1024))
+        .unwrap_or(8 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Response too large".to_string());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn build_client(proxy_url: Option<&str>, timeout_sec: u64) -> reqwest::Client {

@@ -616,8 +616,11 @@ object HomeShowcaseView {
                         rowTotal = favItems.size
                     }
                     cat.id == "local:watched" -> {
-                        rowItems = histItems
-                        rowTotal = histItems.size
+                        rowItems = histItems.map {
+                            val fav = isFavMatch(it)
+                            if (fav != it.isFavorite) it.copy(isFavorite = fav) else it
+                        }
+                        rowTotal = rowItems.size
                     }
                     else -> {
                         val r = byId[cat.id] ?: continue

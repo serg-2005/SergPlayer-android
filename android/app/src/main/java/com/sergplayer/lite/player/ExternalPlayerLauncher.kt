@@ -17,7 +17,7 @@ import org.json.JSONObject
  * start position, and extracts returned position/duration for Continue Watching.
  */
 object ExternalPlayerLauncher {
-    const val REQ_EXTERNAL_PLAYER = 9042
+    const val REQ_EXTERNAL_PLAYER = 9044
     const val PKG_VIMU = "net.gtvbox.videoplayer"
     const val PKG_JUST = "com.brouken.player"
 
@@ -32,7 +32,11 @@ object ExternalPlayerLauncher {
     ): Boolean {
         // Evict poster cache immediately so 1 GB TV boxes give max RAM to Seedpipe + external player.
         PosterLoader.evictAll()
-        SeedpipeService.start(activity)
+        val needsSeedpipe = streamUrl.contains("127.0.0.1") &&
+            (streamUrl.contains("/stream/") || streamUrl.contains("/relay"))
+        if (needsSeedpipe) {
+            SeedpipeService.start(activity)
+        }
 
         val uri = Uri.parse(streamUrl)
         val intent = Intent(Intent.ACTION_VIEW).apply {

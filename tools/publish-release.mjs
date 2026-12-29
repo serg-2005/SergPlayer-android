@@ -238,7 +238,10 @@ async function ghApi(method, url, token, body, contentType = 'application/json')
   let payload;
   if (body !== undefined) {
     headers['Content-Type'] = contentType;
-    payload = contentType === 'application/json' ? JSON.stringify(body) : body;
+    payload =
+      contentType === 'application/json' && !Buffer.isBuffer(body) && typeof body !== 'string'
+        ? JSON.stringify(body)
+        : body;
   }
   const res = await fetch(url, { method, headers, body: payload });
   if (res.status === 204) return null;

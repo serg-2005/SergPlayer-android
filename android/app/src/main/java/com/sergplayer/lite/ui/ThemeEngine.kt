@@ -288,7 +288,7 @@ object ThemeEngine {
     val tokens: SkinTokens get() = active.tokens
 
     val isRussian: Boolean
-        get() = Locale.getDefault().language != "en"
+        get() = LanguageManager.isRussian()
 
     fun applyFromSettings(skinId: String, customJson: String) {
         customSkins = parseCustomSkins(customJson)

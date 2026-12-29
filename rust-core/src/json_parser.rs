@@ -61,6 +61,7 @@ pub async fn run_json_parser(
             target_url,
             HttpFetchOptions {
                 charset: spec.charset.clone(),
+                block_private: true,
                 ..Default::default()
             },
         )

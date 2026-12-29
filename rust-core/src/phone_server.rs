@@ -3,26 +3,70 @@
 //! Starts ONLY when the user opens the "From Phone" dialog and stops on close.
 
 use crate::db::Database;
-use crate::js_runtime::install_zip_parser;
+use crate::js_runtime::{install_zip_parser, validate_user_parser_id};
 use crate::models::{SourceRecord, UserParserRecord, now_millis, now_unix};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+const MAX_PARSER_CODE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PARSER_ZIP_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone)]
 struct PhoneState {
     db: Database,
+    token: String,
+    allowed_origin: String,
+    port: u16,
     on_parser_changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn generate_session_token() -> String {
+    let mut buf = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut buf).is_err() {
+        let now = now_millis();
+        buf[..8].copy_from_slice(&now.to_le_bytes());
+    }
+    hex::encode(buf)
+}
+
+fn check_phone_auth(st: &PhoneState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let orig = origin.trim().trim_end_matches('/');
+        let loopback_origin = format!("http://127.0.0.1:{}", st.port);
+        if orig != st.allowed_origin && orig != loopback_origin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"ok": false, "error": "Invalid Origin"})),
+            ));
+        }
+    }
+    let provided = headers
+        .get("x-sp-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if st.token.is_empty()
+        || provided.len() != st.token.len()
+        || provided.as_bytes() != st.token.as_bytes()
+    {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Unauthorized: scan the QR code again"})),
+        ));
+    }
+    Ok(())
 }
 
 pub struct PhoneServerHandle {
@@ -61,10 +105,15 @@ impl PhoneServerManager {
             .map_err(|e| format!("phone bind: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let ip = local_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
-        let url = format!("http://{ip}:{port}/");
+        let token = generate_session_token();
+        let allowed_origin = format!("http://{ip}:{port}");
+        let url = format!("{allowed_origin}/?t={token}");
 
         let state = PhoneState {
             db,
+            token,
+            allowed_origin,
+            port,
             on_parser_changed,
         };
         let app = Router::new()
@@ -132,15 +181,43 @@ struct DeleteSourceReq {
     id: String,
 }
 
-async fn list_sources_api(State(st): State<PhoneState>) -> impl IntoResponse {
-    let list = st.db.list_sources();
+async fn list_sources_api(
+    State(st): State<PhoneState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(err) = check_phone_auth(&st, &headers) {
+        return err;
+    }
+    // Strip credentials (username/password) from LAN API responses
+    let list: Vec<serde_json::Value> = st
+        .db
+        .list_sources()
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "name": s.name,
+                "url": s.url,
+                "type": s.source_type,
+                "parserId": s.parser_id,
+                "enabled": s.enabled,
+                "builtin": s.builtin,
+                "sortOrder": s.sort_order,
+                "epgUrl": s.epg_url,
+            })
+        })
+        .collect();
     (StatusCode::OK, Json(serde_json::json!({"ok": true, "sources": list})))
 }
 
 async fn delete_playlist_api(
     State(st): State<PhoneState>,
+    headers: HeaderMap,
     Json(req): Json<DeleteSourceReq>,
 ) -> impl IntoResponse {
+    if let Err(err) = check_phone_auth(&st, &headers) {
+        return err;
+    }
     match st.db.delete_source(&req.id) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
         Err(e) => (
@@ -152,8 +229,12 @@ async fn delete_playlist_api(
 
 async fn add_playlist(
     State(st): State<PhoneState>,
+    headers: HeaderMap,
     Json(req): Json<AddPlaylistReq>,
 ) -> impl IntoResponse {
+    if let Err(err) = check_phone_auth(&st, &headers) {
+        return err;
+    }
     let url = req.url.trim().to_string();
     if url.is_empty() {
         return (
@@ -203,11 +284,24 @@ async fn add_playlist(
     }
 }
 
-async fn add_parser_zip(State(st): State<PhoneState>, body: Bytes) -> impl IntoResponse {
+async fn add_parser_zip(
+    State(st): State<PhoneState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Err(err) = check_phone_auth(&st, &headers) {
+        return err;
+    }
     if body.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"ok": false, "error": "Empty ZIP payload"})),
+        );
+    }
+    if body.len() > MAX_PARSER_ZIP_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"ok": false, "error": "ZIP package exceeds 8 MiB limit"})),
         );
     }
     match install_zip_parser(&st.db, &body) {
@@ -236,12 +330,22 @@ struct AddParserReq {
 
 async fn add_parser(
     State(st): State<PhoneState>,
+    headers: HeaderMap,
     Json(req): Json<AddParserReq>,
 ) -> impl IntoResponse {
+    if let Err(err) = check_phone_auth(&st, &headers) {
+        return err;
+    }
     if req.code.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"ok": false, "error": "Пустой код парсера"})),
+        );
+    }
+    if req.code.len() > MAX_PARSER_CODE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"ok": false, "error": "Код парсера превышает 2 МБ"})),
         );
     }
     let fmt = req.format.unwrap_or_else(|| {
@@ -253,8 +357,21 @@ async fn add_parser(
     });
     let id = req
         .id
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("user.parser.{}", now_millis()));
+    if id.starts_with("sp.") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Reserved parser id prefix (sp.*)"})),
+        );
+    }
+    if let Err(e) = validate_user_parser_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": e})),
+        );
+    }
     let name = req
         .name
         .filter(|s| !s.trim().is_empty())
@@ -338,19 +455,20 @@ button{margin-top:12px;width:100%;padding:12px;background:#2f7bf6;color:#fff;bor
 </section>
 <div id="msg"></div>
 <script>
+const SP_TOKEN=(new URLSearchParams(location.search)).get('t')||'';
 const msg=(t,ok)=>{const e=document.getElementById('msg');e.textContent=t;e.style.color=ok?'#4ade80':'#f87171'};
 function toggleXtream(){document.getElementById('xtBox').style.display=plType.value==='xtream'?'block':'none';}
 async function sendPlaylist(){
-  const r=await fetch('/api/playlist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:plName.value,url:plUrl.value,type:plType.value,epgUrl:plEpg.value,username:xtUser.value,password:xtPass.value})});
+  const r=await fetch('/api/playlist',{method:'POST',headers:{'Content-Type':'application/json','X-SP-Token':SP_TOKEN},body:JSON.stringify({name:plName.value,url:plUrl.value,type:plType.value,epgUrl:plEpg.value,username:xtUser.value,password:xtPass.value})});
   const d=await r.json(); msg(d.ok?'OK!':'Error: '+d.error,d.ok);
 }
 async function sendZip(){
   const f=paZip.files&&paZip.files[0]; if(!f){msg('Select a .zip file',false);return;}
-  const r=await fetch('/api/parser-zip',{method:'POST',body:await f.arrayBuffer()});
+  const r=await fetch('/api/parser-zip',{method:'POST',headers:{'X-SP-Token':SP_TOKEN},body:await f.arrayBuffer()});
   const d=await r.json(); msg(d.ok?'Installed: '+d.name:'Error: '+d.error,d.ok);
 }
 async function sendParser(){
-  const r=await fetch('/api/parser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:paName.value,format:paFmt.value,code:paCode.value})});
+  const r=await fetch('/api/parser',{method:'POST',headers:{'Content-Type':'application/json','X-SP-Token':SP_TOKEN},body:JSON.stringify({name:paName.value,format:paFmt.value,code:paCode.value})});
   const d=await r.json(); msg(d.ok?'Installed!':'Error: '+d.error,d.ok);
 }
 </script>

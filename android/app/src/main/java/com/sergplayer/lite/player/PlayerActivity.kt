@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -39,6 +40,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.util.UnstableApi
@@ -50,6 +53,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
@@ -65,6 +69,7 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 import com.sergplayer.lite.CoreBridge
@@ -80,9 +85,11 @@ import com.sergplayer.lite.ui.normalizeSeriesKey
 import com.sergplayer.lite.ui.stripEpisodeSuffix
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import org.json.JSONArray
@@ -92,6 +99,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
 
 /**
  * Full WebOS-ported PlayerActivity (`aSergPlayer4/app/src/ui/components/PlayerLayer.tsx`):
@@ -118,6 +126,7 @@ class PlayerActivity : Activity() {
 
     private lateinit var root: FrameLayout
     private lateinit var playerView: PlayerView
+    private lateinit var customSubtitleView: SubtitleView
     private lateinit var topOverlay: LinearLayout
     private lateinit var bottomOverlay: LinearLayout
     private lateinit var titleTv: TextView
@@ -128,20 +137,44 @@ class PlayerActivity : Activity() {
     private lateinit var seekWrap: FrameLayout
     private lateinit var seekTrack: View
     private lateinit var seekFill: View
+    private lateinit var chapterTicksContainer: FrameLayout
     private lateinit var seekKnob: View
+    private lateinit var chapterPillTv: TextView
     private lateinit var timeCurTv: TextView
     private lateinit var timeDurTv: TextView
     private lateinit var seekHintTv: TextView
     private lateinit var btnScroll: android.widget.HorizontalScrollView
     private lateinit var buttonsRow: LinearLayout
+    private lateinit var btnPrev: FrameLayout
     private lateinit var btnPlayPause: FrameLayout
+    private lateinit var btnNext: FrameLayout
+    private lateinit var btnList: FrameLayout
+    private lateinit var btnChapters: FrameLayout
+    private lateinit var btnIntroSkip: FrameLayout
+    private lateinit var btnInfo: FrameLayout
+    private lateinit var btnAudio: FrameLayout
     private lateinit var btnSubs: FrameLayout
+    private lateinit var btnQuality: FrameLayout
+    private lateinit var speedPill: LinearLayout
     private lateinit var btnFavBottom: FrameLayout
     private lateinit var bSpeedDown: FrameLayout
     private lateinit var bSpeedUp: FrameLayout
     private lateinit var speedValueTv: TextView
     private lateinit var btnAspect: FrameLayout
+    private lateinit var btnExt: FrameLayout
     private var playerButtons: List<View> = emptyList()
+
+    // Chapters drawer & Smart Skip / Next Episode overlay
+    private lateinit var chaptersDrawerOverlay: LinearLayout
+    private lateinit var chaptersDrawerTitleTv: TextView
+    private lateinit var chaptersDrawerScroll: ScrollView
+    private lateinit var chaptersDrawerList: LinearLayout
+    private lateinit var skipOverlayCard: LinearLayout
+    private lateinit var skipTitleTv: TextView
+    private lateinit var skipTimerTv: TextView
+    private lateinit var skipSubtitleTv: TextView
+    private lateinit var skipCancelBtn: FrameLayout
+    private lateinit var skipCancelFill: View
 
     private lateinit var pulseTv: TextView
     private lateinit var streamStatCard: LinearLayout
@@ -161,9 +194,36 @@ class PlayerActivity : Activity() {
     private lateinit var subDelayValTv: TextView
     private lateinit var subBgValTv: TextView
     private val subColorButtons = mutableMapOf<String, View>()
+
+    // Translucent Series Intro/Preview Editor Overlay (tab switcher, start/end capture, ±1s hold-repeat, live nav & test)
+    private lateinit var introEditorOverlay: FrameLayout
+    private lateinit var introEditorPanel: LinearLayout
+    private lateinit var introEditorTabIntroBtn: TextView
+    private lateinit var introEditorTabPreviewBtn: TextView
+    private lateinit var introEditorExplainTv: TextView
+    private lateinit var introStartHeaderTv: TextView
+    private lateinit var introEndHeaderTv: TextView
+    private lateinit var introEditorPosTv: TextView
+    private lateinit var introEditorSummaryTv: TextView
+    private lateinit var introStartValTv: TextView
+    private lateinit var introEndValTv: TextView
+    private lateinit var introNavPlayPauseBtn: TextView
+    private val introEditorRows = mutableListOf<List<View>>()
+    private val introHoldStepHandlers = mutableMapOf<View, (Int) -> Unit>()
+    private val introNavSeekButtons = mutableSetOf<View>()
+    private var introEditorIsPreviewTab: Boolean = false
+    private var introDraftIntroStartSec: Int = 0
+    private var introDraftIntroEndSec: Int = 0
+    private var introDraftPreviewStartSec: Int = 0
+    private var introDraftPreviewEndSec: Int = 0
+    private var introHoldRunnable: Runnable? = null
+    private var introHoldStartRealMs: Long = 0L
+    private var introHoldActiveView: View? = null
+
     private lateinit var drawerOverlay: LinearLayout
     private lateinit var drawerList: LinearLayout
     private lateinit var infoPanel: LinearLayout
+    private lateinit var infoScroll: ScrollView
     private lateinit var infoRowsBox: LinearLayout
     private lateinit var errorCard: LinearLayout
     private lateinit var errorMsgTv: TextView
@@ -179,12 +239,55 @@ class PlayerActivity : Activity() {
     private var keepTorrentAlive: Boolean = false
     private var isTorrent: Boolean = false
     private var isLive: Boolean = false
+    private var noHistory: Boolean = false
     private var isFavorite: Boolean = false
     private var startPosMs: Long = 0L
     private var resumePrompted = false
 
+    // Chapters + Smart Skip / Next Episode state
+    private data class ActiveSkipOffer(
+        val key: String,
+        val title: String,
+        val subtitle: String,
+        val isNextEpisode: Boolean,
+        val windowStartSec: Double,
+        val windowEndSec: Double,
+        val targetNextIdx: Int = -1,
+    )
+
+    private var segmentsLoadJob: Job? = null
+    private var loadedMetaUrl: String = ""
+    private var mkvProbeFinishedEmpty: Boolean = false
+    private var mkvRetryAfterReadyDone: Boolean = false
+    private var mkvChapters: List<MkvChapterInfo> = emptyList()
+    private var mkvSkipSegments: List<SkipSegment> = emptyList()
+    private var remoteSkipSegments: List<SkipSegment> = emptyList()
+    private var mergedSkipSegments: List<SkipSegment> = emptyList()
+    private var lastChapterTicksTrackW: Int = -1
+    private var lastChapterTicksDurMs: Long = -1L
+    private var lastChapterTicksCount: Int = -1
+    private var activeSkipOffer: ActiveSkipOffer? = null
+    private var skipElapsedMs: Long = 0L
+    private var skipTotalMs: Long = 6000L
+    private var skipLastTickRealMs: Long = 0L
+    private val handledOrDismissedSkipKeys = mutableMapOf<String, Double>()
+    private var nextEpisodeDismissed: Boolean = false
+    private var openingAutoSkipSuppressedByRewind: Boolean = false
+    private var currentSeriesSkipKey: String = ""
+    private var currentSeasonNum: Int = 0
+    private var currentEpisodeNum: Int = 0
+    private var previewTestOverride: Boolean = false
+    private var manualSeriesSkipRanges: ManualSeriesSkipRanges = ManualSeriesSkipRanges()
+    private var seekTouchStartPosMs: Long = -1L
+    private var activeDialogCount: Int = 0
+
     private var queueItems: List<JSONObject> = emptyList()
     private var queueIndex: Int = 0
+    @Volatile
+    private var cachedSmartNextIdx: Int? = null
+    @Volatile
+    private var smartNextLoadedForIdx: Int = -1
+    private var fallbackRetryCount: Int = 0
 
     // Two-mode OSD state
     private var osdVisible = false
@@ -217,7 +320,7 @@ class PlayerActivity : Activity() {
     private var aspectMode = "fit"
     private var subFontScale = 100
     private var subLineHeight = 130
-    private var subBottomPct = 6
+    private var subBottomPct = 4
     private var subDelaySec = 0f
     private var subBgOpacity = 60
     private var subColor = "white"
@@ -235,6 +338,11 @@ class PlayerActivity : Activity() {
 
     private val hideOsdRunnable = Runnable { setOsdVisible(false) }
     private val hidePulseRunnable = Runnable { pulseTv.visibility = View.GONE }
+    private val skipTickRunnable = object : Runnable {
+        override fun run() {
+            tickSkipOffer()
+        }
+    }
     private val tickerRunnable = object : Runnable {
         override fun run() {
             updateProgressAndStats()
@@ -265,7 +373,9 @@ class PlayerActivity : Activity() {
         queueItems = parseQueue(pending?.queueJson ?: intent.getStringExtra(EXTRA_QUEUE_JSON))
 
         val itemObj = try { JSONObject(itemJson) } catch (_: Throwable) { JSONObject() }
-        isLive = itemObj.optString("kind") == "live" || streamUrl.contains(".m3u8")
+        noHistory = intent.getBooleanExtra(EXTRA_NO_HISTORY, false) || itemObj.optBoolean("noHistory", false)
+        val itemKind = itemObj.optString("kind")
+        isLive = !noHistory && (itemKind == "live" || (streamUrl.contains(".m3u8") && itemKind.isBlank()))
         isFavorite = itemObj.optBoolean("isFavorite", false)
 
         if (isTorrent) SeedpipeService.start(this)
@@ -294,22 +404,35 @@ class PlayerActivity : Activity() {
             isClickable = true
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             setShutterBackgroundColor(Color.BLACK)
+            subtitleView?.visibility = View.GONE
             setOnClickListener {
-                if (errorCard.visibility == View.VISIBLE || drawerOverlay.visibility == View.VISIBLE || subSettingsOverlay.visibility == View.VISIBLE) return@setOnClickListener
+                if (errorCard.visibility == View.VISIBLE || drawerOverlay.visibility == View.VISIBLE || chaptersDrawerOverlay.visibility == View.VISIBLE || subSettingsOverlay.visibility == View.VISIBLE) return@setOnClickListener
                 if (osdVisible) setOsdVisible(false) else showOsd(buttonsMode = true)
             }
         }
         root.addView(playerView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // ── Subtitle live preview ──
+        // Dedicated SubtitleView fed with normalized cues (strips Subrip/WebVTT default 0.92f / -1 line offset)
+        // so real subtitles sit pixel-aligned with "Subtitle preview" (`subPreviewTv`).
+        customSubtitleView = SubtitleView(this).apply {
+            isFocusable = false
+            isClickable = false
+            setApplyEmbeddedStyles(false)
+            setApplyEmbeddedFontSizes(false)
+            setBottomPaddingFraction(0f)
+        }
+        root.addView(customSubtitleView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // ── Subtitle live preview (bottom edge matches SubtitleView 1:1) ──
         subPreviewTv = TextView(this).apply {
             text = getString(R.string.sub_preview)
             gravity = Gravity.CENTER
             visibility = View.GONE
-            setPadding(dp(16), dp(7), dp(16), dp(7))
+            includeFontPadding = false
+            setPadding(dp(12), dp(3), dp(12), dp(3))
         }
         root.addView(subPreviewTv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = dp(110)
+            bottomMargin = dp(24)
         })
 
         // ── Center Action Pulse HUD (700ms) ──
@@ -509,13 +632,27 @@ class PlayerActivity : Activity() {
                     android.view.MotionEvent.ACTION_DOWN,
                     android.view.MotionEvent.ACTION_MOVE,
                     android.view.MotionEvent.ACTION_UP -> {
+                        val prevPos = exo.currentPosition.coerceAtLeast(0L)
+                        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                            seekTouchStartPosMs = prevPos
+                        }
                         val ratio = ((ev.x - seekTrack.left) / tw.toFloat()).coerceIn(0f, 1f)
                         val target = (ratio * dur).toLong()
+                        val refPos = if (seekTouchStartPosMs >= 0L) seekTouchStartPosMs else prevPos
+                        onUserSeek(refPos, target)
+                        if (ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                            seekTouchStartPosMs = -1L
+                        }
                         exo.seekTo(target)
+                        updateChapterUi(target, dur)
                         updateProgressAndStats()
                         handler.removeCallbacks(hideOsdRunnable)
                         if (exo.playWhenReady) handler.postDelayed(hideOsdRunnable, 6500L)
                         true
+                    }
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        seekTouchStartPosMs = -1L
+                        false
                     }
                     else -> false
                 }
@@ -527,6 +664,11 @@ class PlayerActivity : Activity() {
         seekFill = View(this).apply {
             background = GradientDrawable().apply { setColor(fillCol); cornerRadius = dp(4).toFloat() }
         }
+        chapterTicksContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
         seekKnob = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -536,7 +678,23 @@ class PlayerActivity : Activity() {
         }
         seekWrap.addView(seekTrack, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6), Gravity.CENTER_VERTICAL))
         seekWrap.addView(seekFill, FrameLayout.LayoutParams(0, dp(6), Gravity.CENTER_VERTICAL))
+        seekWrap.addView(chapterTicksContainer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8), Gravity.CENTER_VERTICAL))
         seekWrap.addView(seekKnob, FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER_VERTICAL))
+
+        chapterPillTv = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#BA0B111C"))
+                setStroke(dp(1).coerceAtLeast(1), t.strokeStrong)
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(11), dp(4), dp(11), dp(4))
+            visibility = View.GONE
+        }
 
         val timelineRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -556,28 +714,34 @@ class PlayerActivity : Activity() {
             setPadding(0, 0, 0, dp(8))
         }
 
-        // Icon-only WebOS player navigation bar + < 1.0 > speed control
+        // Player navigation bar with compact condensed labels below icons (ReshalaTV style) + < 1.0 > speed control
         buttonsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val bPrev = makePlayerIconBtn(R.drawable.ic_player_prev, getString(R.string.player_btn_prev)) { switchQueue(-1) }
+        val condensedTypeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+        btnPrev = makePlayerIconBtn(R.drawable.ic_player_prev, getString(R.string.player_btn_prev)) { switchQueue(-1) }
         btnPlayPause = makePlayerIconBtn(
             R.drawable.ic_player_pause,
             getString(R.string.player_btn_pause),
-            widthDp = 52,
-            iconSizeDp = 22,
-            primary = true,
+            widthDp = 54,
+            iconSizeDp = 20,
+            primary = false,
         ) { togglePause(); showOsd(buttonsMode = true) }
-        val bNext = makePlayerIconBtn(R.drawable.ic_player_next, getString(R.string.player_btn_next)) { switchQueue(1) }
-        val bList = makePlayerIconBtn(R.drawable.ic_player_channels, getString(R.string.player_btn_channels)) { openChannelDrawer() }
-        val bInfo = makePlayerIconBtn(R.drawable.ic_player_info, getString(R.string.player_btn_info)) { toggleInfoPanel() }
-        val bAudio = makePlayerIconBtn(R.drawable.ic_player_audio, getString(R.string.player_btn_audio)) { showTrackPicker(C.TRACK_TYPE_AUDIO) }
+        btnNext = makePlayerIconBtn(R.drawable.ic_player_next, getString(R.string.player_btn_next)) { switchQueue(1) }
+        btnList = makePlayerIconBtn(R.drawable.ic_player_channels, getString(R.string.player_btn_channels)) { openChannelDrawer() }
+        btnChapters = makePlayerIconBtn(R.drawable.ic_player_chapters, getString(R.string.player_btn_chapters)) { openChaptersDrawer() }.apply {
+            visibility = View.GONE
+        }
+        btnIntroSkip = makePlayerIconBtn(R.drawable.ic_player_skip_intro, getString(R.string.player_btn_intro), widthDp = 56) { openManualIntroDialog() }.apply {
+            visibility = if (isLive || noHistory) View.GONE else View.VISIBLE
+        }
+        btnInfo = makePlayerIconBtn(R.drawable.ic_player_info, getString(R.string.player_btn_info)) { toggleInfoPanel() }
+        btnAudio = makePlayerIconBtn(R.drawable.ic_player_audio, getString(R.string.player_btn_audio)) { showTrackPicker(C.TRACK_TYPE_AUDIO) }
         btnSubs = makePlayerIconBtn(R.drawable.ic_player_subs, getString(R.string.player_btn_subs)) { openSubtitlesDialog() }
-        val bSubs = btnSubs
-        val bQuality = makePlayerIconBtn(R.drawable.ic_player_quality, getString(R.string.player_btn_quality)) { showQualityPicker() }
+        btnQuality = makePlayerIconBtn(R.drawable.ic_player_quality, getString(R.string.player_btn_quality)) { showQualityPicker() }
 
-        val speedPill = LinearLayout(this).apply {
+        speedPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
@@ -589,30 +753,53 @@ class PlayerActivity : Activity() {
         bSpeedDown = makePlayerIconBtn(
             R.drawable.ic_ui_chevron_left,
             getString(R.string.player_btn_speed),
-            widthDp = 36,
-            heightDp = 44,
-            iconSizeDp = 18,
+            widthDp = 32,
+            heightDp = 52,
+            iconSizeDp = 16,
+            showLabel = false,
         ) { stepSpeed(-1) }
+        val speedCenterCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            isFocusable = false
+        }
         speedValueTv = TextView(this).apply {
             text = formatSpeed(playbackRate)
             setTextColor(Color.WHITE)
             typeface = ThemeEngine.typeface(bold = true)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             gravity = Gravity.CENTER
+            includeFontPadding = false
             minimumWidth = dp(40)
             isFocusable = false
-            setPadding(dp(2), 0, dp(2), 0)
         }
+        val speedCaptionTv = TextView(this).apply {
+            text = getString(R.string.player_btn_speed)
+            setTextColor(Color.parseColor("#CCFFFFFF"))
+            typeface = condensedTypeface
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            letterSpacing = -0.02f
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            isFocusable = false
+            setPadding(0, dp(2), 0, 0)
+        }
+        speedCenterCol.addView(speedValueTv)
+        speedCenterCol.addView(speedCaptionTv)
         bSpeedUp = makePlayerIconBtn(
             R.drawable.ic_ui_chevron_right,
             getString(R.string.player_btn_speed),
-            widthDp = 36,
-            heightDp = 44,
-            iconSizeDp = 18,
+            widthDp = 32,
+            heightDp = 52,
+            iconSizeDp = 16,
+            showLabel = false,
         ) { stepSpeed(1) }
-        speedPill.addView(bSpeedDown, LinearLayout.LayoutParams(dp(36), dp(44)))
-        speedPill.addView(speedValueTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-        speedPill.addView(bSpeedUp, LinearLayout.LayoutParams(dp(36), dp(44)))
+        speedPill.addView(bSpeedDown, LinearLayout.LayoutParams(dp(32), dp(52)))
+        speedPill.addView(speedCenterCol, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)))
+        speedPill.addView(bSpeedUp, LinearLayout.LayoutParams(dp(32), dp(52)))
 
         btnAspect = makePlayerIconBtn(R.drawable.ic_player_aspect, getString(R.string.player_btn_aspect)) { cycleAspect() }
         btnFavBottom = makePlayerIconBtn(
@@ -620,83 +807,93 @@ class PlayerActivity : Activity() {
             getString(R.string.player_btn_fav),
             iconTintOverride = if (isFavorite) Color.parseColor("#FFFFD166") else null,
         ) { toggleFavorite() }
-        val bExt = makePlayerIconBtn(R.drawable.ic_player_external, getString(R.string.player_btn_external)) { launchExternalSystemChooser() }
+        btnExt = makePlayerIconBtn(R.drawable.ic_player_external, getString(R.string.player_btn_external)) { launchExternalSystemChooser() }
 
-        playerButtons = listOf(bPrev, btnPlayPause, bNext, bList, bInfo, bAudio, bSubs, bQuality, bSpeedDown, bSpeedUp, btnAspect, btnFavBottom, bExt)
+        playerButtons = listOf(btnPrev, btnPlayPause, btnNext, btnList, btnChapters, btnIntroSkip, btnInfo, btnAudio, btnSubs, btnQuality, bSpeedDown, bSpeedUp, btnAspect, btnFavBottom, btnExt)
         val rowItems: List<Pair<View, Int>> = listOf(
-            bPrev to 44,
-            btnPlayPause to 52,
-            bNext to 44,
-            bList to 44,
-            bInfo to 44,
-            bAudio to 44,
-            bSubs to 44,
-            bQuality to 44,
+            btnPrev to 54,
+            btnPlayPause to 54,
+            btnNext to 54,
+            btnList to 54,
+            btnChapters to 54,
+            btnIntroSkip to 56,
+            btnInfo to 54,
+            btnAudio to 54,
+            btnSubs to 54,
+            btnQuality to 58,
             speedPill to ViewGroup.LayoutParams.WRAP_CONTENT,
-            btnAspect to 44,
-            btnFavBottom to 44,
-            bExt to 44,
+            btnAspect to 56,
+            btnFavBottom to 54,
+            btnExt to 58,
         )
         for ((v, wDp) in rowItems) {
             val wPx = if (wDp == ViewGroup.LayoutParams.WRAP_CONTENT) ViewGroup.LayoutParams.WRAP_CONTENT else dp(wDp)
-            buttonsRow.addView(v, LinearLayout.LayoutParams(wPx, dp(44)).apply {
-                marginEnd = dp(6)
+            buttonsRow.addView(v, LinearLayout.LayoutParams(wPx, dp(52)).apply {
+                marginEnd = dp(5)
             })
         }
+        updatePlayerButtonsVisibility(null)
         btnScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(buttonsRow)
         }
 
+        bottomOverlay.addView(chapterPillTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(6)
+        })
         bottomOverlay.addView(timelineRow)
         bottomOverlay.addView(seekHintTv)
         bottomOverlay.addView(btnScroll)
         root.addView(bottomOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
-        // ── Right Info Panel (exact webOS .player-panel) ──
-        infoPanel = LinearLayout(this).apply {
+        // ── Right Info Panel (full-content adaptive height up to 94% screen + D-pad scroll fallback) ──
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val infoMaxH = (screenH - dp(24)).coerceAtLeast(dp(220))
+        val infoWidthPx = dp(430).coerceAtMost((screenW * 0.48f).toInt().coerceAtLeast(dp(300)))
+        infoPanel = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cappedHeightSpec = MeasureSpec.makeMeasureSpec(infoMaxH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, cappedHeightSpec)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             background = ThemeEngine.dialogBgDrawable(this@PlayerActivity)
-            setPadding(dp(16), dp(14), dp(16), dp(12))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             visibility = View.GONE
         }
         infoPanel.addView(TextView(this).apply {
             text = getString(R.string.player_info_title).uppercase(Locale.getDefault())
             setTextColor(t.text3)
             typeface = ThemeEngine.typeface(bold = true)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            letterSpacing = 0.1f
-            setPadding(0, 0, 0, dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            letterSpacing = 0.08f
+            setPadding(0, 0, 0, dp(6))
         })
         infoRowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val infoScroll = ScrollView(this).apply {
+        infoScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = true
             isFocusable = false
             addView(infoRowsBox)
         }
-        val infoMaxH = (resources.displayMetrics.heightPixels * 0.68f).toInt()
-        infoPanel.addView(infoScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            weight = 1f
-        })
+        infoPanel.addView(infoScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         infoPanel.addView(TextView(this).apply {
             text = getString(R.string.player_info_hints)
             setTextColor(t.text3)
             typeface = ThemeEngine.typeface()
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(0, dp(8), 0, 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(0, dp(6), 0, 0)
         })
-        val infoLp = FrameLayout.LayoutParams(dp(380), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(78); marginEnd = dp(20)
+        val infoLp = FrameLayout.LayoutParams(infoWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+            topMargin = dp(12); bottomMargin = dp(12); marginEnd = dp(18)
         }
         root.addView(infoPanel, infoLp)
-        infoPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (infoMaxH > 0 && infoPanel.height > infoMaxH) {
-                infoPanel.layoutParams = (infoPanel.layoutParams as FrameLayout.LayoutParams).apply { height = infoMaxH }
-            }
-        }
 
         // ── Inline WebOS Subtitle Settings Panel (.sub-settings-panel) ──
         buildSubSettingsOverlay()
+
+        // ── Translucent Series Intro Editor Panel ──
+        buildIntroEditorOverlay()
 
         // ── Right Channel/Episode Drawer ──
         drawerOverlay = LinearLayout(this).apply {
@@ -716,6 +913,114 @@ class PlayerActivity : Activity() {
         val drawerScroll = ScrollView(this).apply { addView(drawerList) }
         drawerOverlay.addView(drawerScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(drawerOverlay, FrameLayout.LayoutParams(dp(370), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
+
+        // ── Right MKV Chapters Drawer ──
+        chaptersDrawerOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ThemeEngine.dialogBgDrawable(this@PlayerActivity)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            visibility = View.GONE
+            isClickable = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        chaptersDrawerTitleTv = TextView(this).apply {
+            text = getString(R.string.player_btn_chapters)
+            setTextColor(t.text)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(0, 0, 0, dp(10))
+        }
+        chaptersDrawerOverlay.addView(chaptersDrawerTitleTv)
+        chaptersDrawerList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        chaptersDrawerScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            isFocusable = false
+            addView(chaptersDrawerList)
+        }
+        chaptersDrawerOverlay.addView(chaptersDrawerScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(chaptersDrawerOverlay, FrameLayout.LayoutParams(dp(370), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
+
+        // ── Unified Smart Skip / Next Episode Countdown Overlay (bottom-right) ──
+        skipOverlayCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EB0B111C"))
+                setStroke(dp(1).coerceAtLeast(1), t.strokeStrong)
+                cornerRadius = dp(14).toFloat()
+            }
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            visibility = View.GONE
+            isClickable = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        val skipHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        skipTitleTv = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        skipTimerTv = TextView(this).apply {
+            setTextColor(t.accent)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(dp(10), 0, 0, 0)
+        }
+        skipHeaderRow.addView(skipTitleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        skipHeaderRow.addView(skipTimerTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        skipSubtitleTv = TextView(this).apply {
+            setTextColor(t.text2)
+            typeface = ThemeEngine.typeface()
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, 0)
+            visibility = View.GONE
+        }
+        skipCancelBtn = FrameLayout(this).apply {
+            isFocusable = true
+            isClickable = true
+            background = ThemeEngine.buttonSelector(this@PlayerActivity, primary = false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                clipToOutline = true
+            }
+            setOnClickListener { cancelActiveSkipOffer() }
+        }
+        skipCancelFill = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(ThemeEngine.blendAlpha(t.accent, 0.55f))
+                cornerRadius = dp(9).toFloat()
+            }
+            isClickable = false
+            isFocusable = false
+        }
+        val skipCancelLbl = TextView(this).apply {
+            text = getString(R.string.common_cancel)
+            setTextColor(Color.WHITE)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            isClickable = false
+            isFocusable = false
+        }
+        skipCancelBtn.addView(skipCancelFill, FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START))
+        skipCancelBtn.addView(skipCancelLbl, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        skipOverlayCard.addView(skipHeaderRow)
+        skipOverlayCard.addView(skipSubtitleTv)
+        skipOverlayCard.addView(skipCancelBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
+            topMargin = dp(10)
+        })
+        root.addView(
+            skipOverlayCard,
+            FrameLayout.LayoutParams(dp(300), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(24)
+                bottomMargin = dp(28)
+            },
+        )
 
         // ── Focus-Trapped Error Card ──
         errorCard = LinearLayout(this).apply {
@@ -757,32 +1062,85 @@ class PlayerActivity : Activity() {
 
         refreshTopChips()
         setContentView(root)
+        root.post { applySubtitleStyle() }
     }
 
     private fun makePlayerIconBtn(
         iconRes: Int,
         contentDesc: String,
-        widthDp: Int = 44,
-        heightDp: Int = 44,
+        widthDp: Int = 54,
+        heightDp: Int = 52,
         iconSizeDp: Int = 20,
         primary: Boolean = false,
         iconTintOverride: Int? = null,
+        showLabel: Boolean = true,
         onClick: () -> Unit,
-    ): FrameLayout = UiIcons.makeIconOnlyButton(
-        this,
-        iconRes = iconRes,
-        widthDp = widthDp,
-        heightDp = heightDp,
-        iconSizeDp = iconSizeDp,
-        primary = primary,
-        contentDesc = contentDesc,
-        iconTintOverride = iconTintOverride,
-    ).apply {
-        setOnClickListener {
-            onClick()
-            handler.removeCallbacks(hideOsdRunnable)
-            if (player?.playWhenReady != false) {
-                handler.postDelayed(hideOsdRunnable, 6500L)
+    ): FrameLayout {
+        val w = dp(widthDp)
+        val h = dp(heightDp)
+        val iconPx = dp(iconSizeDp)
+        val iconFg = iconTintOverride ?: ThemeEngine.focusedTextColor(false, false)
+        val labelDefaultColor = Color.parseColor("#CCFFFFFF")
+        val condensedTypeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+
+        return FrameLayout(this).apply {
+            background = ThemeEngine.buttonSelector(this@PlayerActivity, primary = primary)
+            isFocusable = true
+            isFocusableInTouchMode = false
+            minimumWidth = w
+            minimumHeight = h
+            if (contentDesc.isNotEmpty()) contentDescription = contentDesc
+            layoutParams = LinearLayout.LayoutParams(w, h)
+
+            val inner = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                isClickable = false
+                isFocusable = false
+            }
+            val iv = UiIcons.makeIconView(this@PlayerActivity, iconRes, iconSizeDp, iconFg).apply {
+                tag = UiIcons.ICON_TAG
+            }
+            inner.addView(iv, LinearLayout.LayoutParams(iconPx, iconPx))
+
+            if (showLabel && contentDesc.isNotEmpty()) {
+                val lbl = TextView(this@PlayerActivity).apply {
+                    tag = UiIcons.LABEL_TAG
+                    text = contentDesc
+                    setTextColor(labelDefaultColor)
+                    typeface = condensedTypeface
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                    letterSpacing = -0.02f
+                    includeFontPadding = false
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                    isClickable = false
+                    isFocusable = false
+                }
+                inner.addView(
+                    lbl,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(2)
+                    },
+                )
+            }
+            addView(inner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+
+            setOnFocusChangeListener { v, hasFocus ->
+                val iconCol = if (iconTintOverride != null && !hasFocus) iconTintOverride
+                else ThemeEngine.focusedTextColor(hasFocus, v.isSelected)
+                UiIcons.tintIcon(v.findViewWithTag(UiIcons.ICON_TAG), iconCol)
+                val lblCol = if (hasFocus) ThemeEngine.focusedTextColor(true, v.isSelected) else labelDefaultColor
+                v.findViewWithTag<TextView>(UiIcons.LABEL_TAG)?.setTextColor(lblCol)
+            }
+            setOnClickListener {
+                onClick()
+                handler.removeCallbacks(hideOsdRunnable)
+                if (player?.playWhenReady != false) {
+                    handler.postDelayed(hideOsdRunnable, 6500L)
+                }
             }
         }
     }
@@ -831,7 +1189,7 @@ class PlayerActivity : Activity() {
             ThemeEngine.applyFromSettings(s.optString("skin", "default"), s.optString("customSkinsJson", "[]"))
             subFontScale = s.optInt("subtitleFontScale", 100)
             subLineHeight = s.optInt("subtitleLineHeight", 130)
-            subBottomPct = s.optInt("subtitleBottomPct", 6)
+            subBottomPct = s.optInt("subtitleBottomPct", 4).coerceIn(0, 40)
             subDelaySec = s.optDouble("subtitleDelaySec", 0.0).toFloat()
             subBgOpacity = s.optInt("subtitleBgOpacity", 60)
             subColor = s.optString("subtitleColor", "white")
@@ -843,9 +1201,9 @@ class PlayerActivity : Activity() {
             applyAspectMode()
             loadEpgBanner()
 
-            if (startPosMs > 30_000L && !resumePrompted) {
+            if (!noHistory && startPosMs > 30_000L && !resumePrompted) {
                 resumePrompted = true
-                FocusTrapDialog.showConfirm(
+                val dlg = FocusTrapDialog.showConfirm(
                     this@PlayerActivity,
                     getString(R.string.player_continue_title),
                     "",
@@ -854,8 +1212,11 @@ class PlayerActivity : Activity() {
                     onPositive = { startExoPlayer(startPosMs) },
                     onNegative = { startExoPlayer(0L) },
                 )
+                dlg.setCancelable(false)
+                dlg.setCanceledOnTouchOutside(false)
+                trackDialog(dlg)
             } else {
-                startExoPlayer(startPosMs)
+                startExoPlayer(if (noHistory) 0L else startPosMs)
             }
         }
     }
@@ -874,11 +1235,8 @@ class PlayerActivity : Activity() {
                 epgBannerTv.visibility = View.GONE
                 return@launch
             }
-            val fmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
-                if (tzOff != 0) {
-                    val sign = if (tzOff >= 0) "+" else "-"
-                    timeZone = java.util.TimeZone.getTimeZone("GMT$sign${kotlin.math.abs(tzOff)}")
-                }
+            val fmt = SimpleDateFormat("HH:mm", com.sergplayer.lite.ui.LanguageManager.activeLocale(this@PlayerActivity)).apply {
+                timeZone = com.sergplayer.lite.ui.UiScaleHelper.resolveTimeZone(this@PlayerActivity, tzOff)
             }
             val p0 = arr.optJSONObject(0) ?: return@launch
             val nowStr = "${fmt.format(Date(p0.optLong("startTs") * 1000L))} ${p0.optString("title")}"
@@ -1156,6 +1514,24 @@ class PlayerActivity : Activity() {
         })
 
         exo.addListener(object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                val normalized = cueGroup.cues.map { cue ->
+                    val isTopCue = (cue.lineType == Cue.LINE_TYPE_FRACTION && cue.line != Cue.DIMEN_UNSET && cue.line < 0.35f) ||
+                        (cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line != Cue.DIMEN_UNSET && cue.line >= 0f && cue.line <= 3f)
+                    if (isTopCue) {
+                        cue
+                    } else {
+                        // Strip Subrip/WebVTT/SSA default bottom fraction (e.g. 0.92f or line=-1) that pushed
+                        // subtitles one full line higher than "Subtitle preview".
+                        cue.buildUpon()
+                            .setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET)
+                            .setLineAnchor(Cue.TYPE_UNSET)
+                            .build()
+                    }
+                }
+                customSubtitleView.setCues(normalized)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val showBuf = playbackState == Player.STATE_BUFFERING || (isTorrent && playbackState == Player.STATE_IDLE)
                 streamStatCard.visibility = if (showBuf && errorCard.visibility != View.VISIBLE) View.VISIBLE else View.GONE
@@ -1168,25 +1544,44 @@ class PlayerActivity : Activity() {
                     streamStatNameTv.text = title
                 }
                 if (playbackState == Player.STATE_READY) {
-                    swFallbackTried = false
-                    ffmpegAudioRetryTried = false
-                    audioTrackFallbackTried = false
+                    val durMs = exo.duration.coerceAtLeast(0L)
+                    if (durMs > 0L && mkvChapters.isNotEmpty()) {
+                        mkvSkipSegments = SkipSegmentsEngine.extractSkipSegmentsFromChapters(mkvChapters, durMs / 1000.0)
+                        mergedSkipSegments = SkipSegmentsEngine.mergeSkipSegments(mkvSkipSegments, remoteSkipSegments)
+                        updateChapterUi(exo.currentPosition.coerceAtLeast(0L), durMs)
+                    } else if (mkvChapters.isEmpty() && mkvProbeFinishedEmpty && !mkvRetryAfterReadyDone && !isLive && !noHistory) {
+                        // Retry MKV chapters probe once after torrent stream is READY and peers are actively serving
+                        mkvRetryAfterReadyDone = true
+                        retryMkvChaptersAfterReady()
+                    }
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     saveProgress(force = true)
+                    hideSkipOffer()
                     if (queueItems.size > 1 && !isLive) {
-                        val nextIdx = resolveSmartNextIndex()
-                        if (nextIdx != null && nextIdx != queueIndex) {
-                            switchQueue(nextIdx - queueIndex)
+                        if (nextEpisodeDismissed) {
+                            showOsd(buttonsMode = true)
                         } else {
-                            finish()
+                            val nextIdx = getCachedSmartNextIndex()
+                            if (nextIdx != null && nextIdx != queueIndex) {
+                                switchQueue(nextIdx - queueIndex)
+                            } else {
+                                finish()
+                            }
                         }
                     } else finish()
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                UiIcons.setButtonIcon(btnPlayPause, if (isPlaying) R.drawable.ic_player_pause else R.drawable.ic_player_play)
+                UiIcons.setButtonLabelAndIcon(
+                    btnPlayPause,
+                    getString(if (isPlaying) R.string.player_btn_pause else R.string.player_btn_play),
+                    if (isPlaying) R.drawable.ic_player_pause else R.drawable.ic_player_play,
+                )
+                if (::introNavPlayPauseBtn.isInitialized) {
+                    updateIntroNavPlayPauseLabel(isPlaying)
+                }
                 if (!isPlaying) {
                     handler.removeCallbacks(hideOsdRunnable)
                 } else if (osdVisible) {
@@ -1209,6 +1604,7 @@ class PlayerActivity : Activity() {
                     totalRenderedFrames = it.renderedOutputBufferCount
                     if (it.droppedBufferCount > droppedFrames) droppedFrames = it.droppedBufferCount
                 }
+                updatePlayerButtonsVisibility(tracks)
                 refreshTopChips()
                 if (infoPanel.visibility == View.VISIBLE) refreshInfoPanel(lastTorrentStat)
             }
@@ -1239,16 +1635,18 @@ class PlayerActivity : Activity() {
                     )
 
                 // 1) If FFmpeg audio hit a corrupt leading packet, retry the SAME audio track once skipping +350ms
-                if (isAudioErr && !disableFfmpegAudio && !ffmpegAudioRetryTried) {
+                if (isAudioErr && !disableFfmpegAudio && !ffmpegAudioRetryTried && fallbackRetryCount < 4) {
                     ffmpegAudioRetryTried = true
+                    fallbackRetryCount++
                     val resumeAt = ((player?.currentPosition ?: startPosMs).coerceAtLeast(0L)) + 350L
                     handler.post { startExoPlayer(resumeAt) }
                     return
                 }
 
                 // 2) If platform actually has a MediaCodec for this audio MIME, try platform audio renderer (keeping HW video!)
-                if (isAudioErr && !disableFfmpegAudio && hasPlatformAudioDecoder(errMime)) {
+                if (isAudioErr && !disableFfmpegAudio && fallbackRetryCount < 4 && hasPlatformAudioDecoder(errMime)) {
                     disableFfmpegAudio = true
+                    fallbackRetryCount++
                     val resumeAt = (player?.currentPosition ?: startPosMs).coerceAtLeast(0L)
                     pulse("System audio fallback")
                     handler.post { startExoPlayer(resumeAt) }
@@ -1293,8 +1691,9 @@ class PlayerActivity : Activity() {
                 }
 
                 // 3) ONLY for actual VIDEO decoder errors, fall back to FFmpeg SW video (never triggered by audio!)
-                if (isVideoErr && !swFallbackTried) {
+                if (isVideoErr && !swFallbackTried && fallbackRetryCount < 4) {
                     swFallbackTried = true
+                    fallbackRetryCount++
                     preferSoftwareDecoder = true
                     val resumeAt = (player?.currentPosition ?: startPosMs).coerceAtLeast(0L)
                     pulse("FFmpeg SW")
@@ -1326,8 +1725,11 @@ class PlayerActivity : Activity() {
         player = exo
         applySubtitleStyle()
         applyAspectMode()
+        handler.removeCallbacks(tickerRunnable)
         handler.post(tickerRunnable)
         showOsd(buttonsMode = false)
+        prefetchSmartNextIndex()
+        loadChaptersAndSkipSegments()
     }
 
     private fun hasPlatformAudioDecoder(mime: String): Boolean {
@@ -1419,20 +1821,42 @@ class PlayerActivity : Activity() {
         return p
     }
 
-    private fun resolveSmartNextIndex(): Int? {
-        if (queueItems.size <= 1) return null
-        return try {
-            val arr = JSONArray()
-            for (q in queueItems) {
-                arr.put(JSONObject().put("id", q.optString("url")).put("name", q.optString("name")).put("url", q.optString("url")))
-            }
-            val r = CoreBridge.callSync("episode.resolveNext", JSONObject().put("items", arr).put("currentIdx", queueIndex))
-            val d = CoreBridge.optDataObject(r)
-            if (d.has("nextIdx") && !d.isNull("nextIdx")) d.optInt("nextIdx", -1).takeIf { it in queueItems.indices }
-            else null
-        } catch (_: Throwable) {
-            if (queueIndex + 1 < queueItems.size) queueIndex + 1 else null
+    private fun prefetchSmartNextIndex() {
+        if (queueItems.size <= 1) {
+            cachedSmartNextIdx = null
+            smartNextLoadedForIdx = queueIndex
+            return
         }
+        val targetIdx = queueIndex
+        if (smartNextLoadedForIdx == targetIdx) return
+        cachedSmartNextIdx = if (targetIdx + 1 < queueItems.size) targetIdx + 1 else null
+        smartNextLoadedForIdx = targetIdx
+        val snapshot = queueItems.toList()
+        scope.launch(Dispatchers.IO) {
+            val resolved = try {
+                val arr = JSONArray()
+                for (q in snapshot) {
+                    arr.put(JSONObject().put("id", q.optString("url")).put("name", q.optString("name")).put("url", q.optString("url")))
+                }
+                val r = CoreBridge.callSync("episode.resolveNext", JSONObject().put("items", arr).put("currentIdx", targetIdx))
+                val d = CoreBridge.optDataObject(r)
+                if (d.has("nextIdx") && !d.isNull("nextIdx")) d.optInt("nextIdx", -1).takeIf { it in snapshot.indices }
+                else null
+            } catch (_: Throwable) {
+                if (targetIdx + 1 < snapshot.size) targetIdx + 1 else null
+            }
+            if (queueIndex == targetIdx) {
+                cachedSmartNextIdx = resolved
+            }
+        }
+    }
+
+    private fun getCachedSmartNextIndex(): Int? {
+        if (queueItems.size <= 1) return null
+        if (smartNextLoadedForIdx != queueIndex) {
+            prefetchSmartNextIndex()
+        }
+        return cachedSmartNextIdx
     }
 
     private fun switchQueue(delta: Int) {
@@ -1451,7 +1875,9 @@ class PlayerActivity : Activity() {
             val obj = JSONObject(itemJson)
             obj.optJSONArray("subtitles")?.toString() ?: "[]"
         } catch (_: Throwable) { "[]" }
-        isLive = q.optString("kind") == "live" || streamUrl.contains(".m3u8")
+        noHistory = noHistory || q.optBoolean("noHistory", false)
+        val qKind = q.optString("kind")
+        isLive = !noHistory && (qKind == "live" || (streamUrl.contains(".m3u8") && qKind.isBlank()))
         titleTv.text = title
         startPosMs = 0L
         preferSoftwareDecoder = false
@@ -1460,6 +1886,12 @@ class PlayerActivity : Activity() {
         disableFfmpegAudio = false
         audioTrackFallbackTried = false
         muteAudioFallbackTried = false
+        fallbackRetryCount = 0
+        smartNextLoadedForIdx = -1
+        cachedSmartNextIdx = null
+        muteAudioFallbackTried = false
+        resetChaptersAndSkipState()
+        updatePlayerButtonsVisibility(null)
         refreshTopChips()
         loadEpgBanner()
         pulse(title)
@@ -1471,6 +1903,7 @@ class PlayerActivity : Activity() {
             drawerOverlay.visibility = View.GONE
             return
         }
+        chaptersDrawerOverlay.visibility = View.GONE
         infoPanel.visibility = View.GONE
         drawerList.removeAllViews()
         if (queueItems.isEmpty()) {
@@ -1509,6 +1942,7 @@ class PlayerActivity : Activity() {
 
     private fun toggleInfoPanel() {
         drawerOverlay.visibility = View.GONE
+        chaptersDrawerOverlay.visibility = View.GONE
         subSettingsOverlay.visibility = View.GONE
         subPreviewTv.visibility = View.GONE
         infoPanel.visibility = if (infoPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
@@ -1720,14 +2154,15 @@ class PlayerActivity : Activity() {
         rows.add(getString(R.string.player_info_buffer) to String.format(Locale.US, "%.1f s", bufSec))
 
         if (torrentObj != null) {
-            val spd = torrentObj.optLong("downloadSpeedBps", 0L) / (1024.0 * 1024.0)
+            val spdBps = torrentObj.optLong("downloadSpeedBps", 0L)
+            val spdLabel = formatSpeedUnit(spdBps)
             val cacheMb = torrentObj.optLong("cacheUsedBytes", 0L) / (1024.0 * 1024.0)
             val capMb = torrentObj.optLong("cacheCapBytes", 0L) / (1024.0 * 1024.0)
             rows.add(
                 getString(R.string.player_info_torrent) to String.format(
                     Locale.US,
-                    "↓ %.1f %s/s · S:%d/P:%d · %.0f/%.0f %s",
-                    spd, mb, torrentObj.optInt("seeds"), torrentObj.optInt("peersConnected"), cacheMb, capMb, mb,
+                    "↓ %s/s · S:%d/P:%d · %.0f/%.0f %s",
+                    spdLabel, torrentObj.optInt("seeds"), torrentObj.optInt("peersConnected"), cacheMb, capMb, mb,
                 ),
             )
         }
@@ -1738,13 +2173,13 @@ class PlayerActivity : Activity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(5), 0, dp(5))
+                setPadding(0, dp(3), 0, dp(3))
             }
             val lblTv = TextView(this).apply {
                 text = label
                 setTextColor(t.text2)
                 typeface = ThemeEngine.typeface()
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -1752,11 +2187,11 @@ class PlayerActivity : Activity() {
                 text = value
                 setTextColor(t.text)
                 typeface = ThemeEngine.typeface(bold = true)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 gravity = Gravity.END
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(10), 0, 0, 0)
+                setPadding(dp(8), 0, 0, 0)
             }
             row.addView(lblTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             row.addView(valTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1834,7 +2269,7 @@ class PlayerActivity : Activity() {
                 refs.add(g to i)
             }
         }
-        FocusTrapDialog.showSelect(this, getString(R.string.player_btn_quality), opts) { p ->
+        val dlg = FocusTrapDialog.showSelect(this, getString(R.string.player_btn_quality), opts) { p ->
             if (p.value == "__auto__") {
                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
             } else {
@@ -1843,6 +2278,7 @@ class PlayerActivity : Activity() {
                     .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, idx)).build()
             }
         }
+        trackDialog(dlg)
     }
 
     private fun openSubtitlesDialog() {
@@ -1886,7 +2322,7 @@ class PlayerActivity : Activity() {
                 }
             }
         }
-        dlg.setOnDismissListener {
+        trackDialog(dlg) {
             if (!openingSubSettings && osdVisible && osdButtonsMode) {
                 bottomOverlay.postDelayed({
                     if (osdVisible && osdButtonsMode && subSettingsOverlay.visibility != View.VISIBLE) {
@@ -1928,19 +2364,29 @@ class PlayerActivity : Activity() {
         val bgAlpha = ((subBgOpacity.coerceIn(0, 90) / 100f) * 255f).toInt()
         val bgColor = Color.argb(bgAlpha, 0, 0, 0)
         val style = CaptionStyleCompat(textColor, bgColor, Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, ThemeEngine.typeface())
-        playerView.subtitleView?.apply {
+        val containerH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val bottomPx = ((subBottomPct.coerceIn(0, 40) / 100f) * containerH).toInt().coerceAtLeast(0)
+        val textSp = 18f * (subFontScale / 100f)
+
+        // Position both our normalized SubtitleView and "Subtitle preview" using the exact same bottomPx
+        // with bottomPaddingFraction = 0f and stripped cue.line so they align 1:1 without the +1 line jump.
+        customSubtitleView.apply {
+            setApplyEmbeddedStyles(false)
+            setApplyEmbeddedFontSizes(false)
             setStyle(style)
-            setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, 18f * (subFontScale / 100f))
-            setBottomPaddingFraction(subBottomPct / 100f)
+            setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+            setBottomPaddingFraction(0f)
+            setPadding(0, 0, 0, bottomPx)
+            requestLayout()
         }
+        playerView.subtitleView?.visibility = View.GONE
         subPreviewTv.setTextColor(textColor)
         subPreviewTv.setBackgroundColor(bgColor)
-        subPreviewTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f * (subFontScale / 100f))
+        subPreviewTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
         subPreviewTv.setLineSpacing(0f, subLineHeight / 100f)
-        val screenH = resources.displayMetrics.heightPixels
         val lp = subPreviewTv.layoutParams as? FrameLayout.LayoutParams
-        if (lp != null && screenH > 0) {
-            lp.bottomMargin = ((subBottomPct.coerceIn(2, 40) / 100f) * screenH).toInt()
+        if (lp != null && containerH > 0) {
+            lp.bottomMargin = bottomPx
             subPreviewTv.layoutParams = lp
         }
     }
@@ -1960,7 +2406,7 @@ class PlayerActivity : Activity() {
             }
         }
         val titleRes = if (trackType == C.TRACK_TYPE_AUDIO) R.string.player_audio_tracks else R.string.player_sub_tracks
-        FocusTrapDialog.showSelect(this, getString(titleRes), options) { picked ->
+        val dlg = FocusTrapDialog.showSelect(this, getString(titleRes), options) { picked ->
             if (picked.value == "__off__") {
                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                 return@showSelect
@@ -1971,6 +2417,7 @@ class PlayerActivity : Activity() {
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIdx))
                 .build()
         }
+        trackDialog(dlg)
     }
 
     private fun buildSubSettingsOverlay() {
@@ -2064,8 +2511,8 @@ class PlayerActivity : Activity() {
             getString(R.string.sub_label_bottom),
             "−", "+",
             { subBottomValTv = it },
-            { subBottomPct = (subBottomPct - 2).coerceIn(2, 40) },
-            { subBottomPct = (subBottomPct + 2).coerceIn(2, 40) },
+            { subBottomPct = (subBottomPct - 2).coerceIn(0, 40) },
+            { subBottomPct = (subBottomPct + 2).coerceIn(0, 40) },
         )
         addStepperRow(
             getString(R.string.sub_label_delay),
@@ -2150,7 +2597,7 @@ class PlayerActivity : Activity() {
             setOnClickListener {
                 subFontScale = 100
                 subLineHeight = 130
-                subBottomPct = 6
+                subBottomPct = 4
                 subDelaySec = 0f
                 subBgOpacity = 60
                 subColor = "white"
@@ -2217,6 +2664,7 @@ class PlayerActivity : Activity() {
     private fun openSubSettingsPanel() {
         infoPanel.visibility = View.GONE
         drawerOverlay.visibility = View.GONE
+        chaptersDrawerOverlay.visibility = View.GONE
         setOsdVisible(false)
         refreshSubSettingsValues()
         applySubtitleStyle()
@@ -2243,6 +2691,1410 @@ class PlayerActivity : Activity() {
         showOsd(buttonsMode = true, focusTarget = btnSubs)
     }
 
+    // ── Dialog tracking, MKV Chapters & Smart Skip / Next Episode ──
+
+    private fun trackDialog(dlg: android.app.Dialog, onDismissExtra: (() -> Unit)? = null) {
+        activeDialogCount++
+        dlg.setOnDismissListener {
+            activeDialogCount = (activeDialogCount - 1).coerceAtLeast(0)
+            onDismissExtra?.invoke()
+        }
+    }
+
+    private fun resetChaptersAndSkipState() {
+        segmentsLoadJob?.cancel()
+        segmentsLoadJob = null
+        loadedMetaUrl = ""
+        mkvProbeFinishedEmpty = false
+        mkvRetryAfterReadyDone = false
+        mkvChapters = emptyList()
+        mkvSkipSegments = emptyList()
+        remoteSkipSegments = emptyList()
+        mergedSkipSegments = emptyList()
+        lastChapterTicksTrackW = -1
+        lastChapterTicksDurMs = -1L
+        lastChapterTicksCount = -1
+        handledOrDismissedSkipKeys.clear()
+        nextEpisodeDismissed = false
+        openingAutoSkipSuppressedByRewind = false
+        currentSeriesSkipKey = ""
+        currentSeasonNum = 0
+        currentEpisodeNum = 0
+        previewTestOverride = false
+        manualSeriesSkipRanges = ManualSeriesSkipRanges()
+        if (::btnIntroSkip.isInitialized) updateIntroSkipButtonState()
+        if (::introEditorOverlay.isInitialized && introEditorOverlay.visibility == View.VISIBLE) {
+            closeIntroEditor(restoreOsd = false)
+        }
+        hideSkipOffer()
+        chaptersDrawerOverlay.visibility = View.GONE
+        btnChapters.visibility = View.GONE
+        chapterPillTv.visibility = View.GONE
+        chapterTicksContainer.removeAllViews()
+        chapterTicksContainer.visibility = View.GONE
+    }
+
+    private fun resolveSeriesSkipKey(itemObj: JSONObject, imdbId: String): String {
+        val normImdb = imdbId.trim().lowercase(Locale.ROOT)
+        if (SkipSegmentsEngine.isValidImdbId(normImdb)) return "imdb:$normImdb"
+        val cardId = itemObj.optString("cardId", "").trim()
+        if (cardId.isNotEmpty()) return "card:$cardId"
+        val seriesTitle = itemObj.optString("seriesTitle", "").trim()
+        val baseTitle = seriesTitle.ifBlank {
+            stripEpisodeSuffix(title).ifBlank {
+                stripEpisodeSuffix(itemObj.optString("name", "")).ifBlank { title }
+            }
+        }
+        val normTitle = normalizeSeriesKey(baseTitle)
+        if (normTitle.isNotEmpty()) return "title:$normTitle"
+        return itemObj.optString("id", "").trim().ifBlank { streamUrl }
+    }
+
+    private fun ensureSeriesSkipKey(): String {
+        if (currentSeriesSkipKey.isNotEmpty()) return currentSeriesSkipKey
+        val itemObj = try { JSONObject(itemJson) } catch (_: Throwable) { JSONObject() }
+        val imdbId = itemObj.optString("imdbId", "").ifBlank { itemObj.optString("imdb_id", "") }.trim()
+        currentSeriesSkipKey = resolveSeriesSkipKey(itemObj, imdbId)
+        manualSeriesSkipRanges = SkipPrefs.getSeriesSkipRanges(this, currentSeriesSkipKey)
+        return currentSeriesSkipKey
+    }
+
+    private fun recomputeMergedSkipSegments() {
+        mergedSkipSegments = SkipSegmentsEngine.mergeSkipSegments(
+            mkvSegments = mkvSkipSegments,
+            remoteSegments = remoteSkipSegments,
+            manualIntro = manualSeriesSkipRanges.intro,
+            manualPreview = manualSeriesSkipRanges.preview,
+        )
+    }
+
+    private fun hasExternalSubtitles(): Boolean {
+        if (subtitlesJson.isBlank() || subtitlesJson == "[]") return false
+        return try {
+            JSONArray(subtitlesJson).length() > 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun updatePlayerButtonsVisibility(tracks: Tracks? = player?.currentTracks) {
+        if (!::btnPlayPause.isInitialized) return
+        val hasQueue = queueItems.size > 1
+        btnPrev.visibility = if (hasQueue && queueIndex > 0) View.VISIBLE else View.GONE
+        btnNext.visibility = if (hasQueue && queueIndex < queueItems.lastIndex) View.VISIBLE else View.GONE
+        btnList.visibility = if (hasQueue) View.VISIBLE else View.GONE
+        btnChapters.visibility = if (mkvChapters.size >= 2 && !isLive) View.VISIBLE else View.GONE
+        btnIntroSkip.visibility = if (!isLive && !noHistory) View.VISIBLE else View.GONE
+
+        var audioCount = 0
+        var textCount = 0
+        var videoCount = 0
+        if (tracks != null) {
+            for (g in tracks.groups) {
+                when (g.type) {
+                    C.TRACK_TYPE_AUDIO -> audioCount += g.length
+                    C.TRACK_TYPE_TEXT -> textCount += g.length
+                    C.TRACK_TYPE_VIDEO -> videoCount += g.length
+                }
+            }
+        }
+        btnAudio.visibility = if (audioCount > 1) View.VISIBLE else View.GONE
+        btnSubs.visibility = if (textCount > 0 || hasExternalSubtitles()) View.VISIBLE else View.GONE
+        btnQuality.visibility = if (videoCount > 1) View.VISIBLE else View.GONE
+
+        val speedVis = if (!isLive) View.VISIBLE else View.GONE
+        speedPill.visibility = speedVis
+        bSpeedDown.visibility = speedVis
+        bSpeedUp.visibility = speedVis
+
+        btnFavBottom.visibility = if (!noHistory) View.VISIBLE else View.GONE
+
+        if (osdVisible && osdButtonsMode && !hasAnyOverlayBlockingSkip()) {
+            val cur = currentFocus
+            if (cur != null && playerButtons.contains(cur) && cur.visibility != View.VISIBLE) {
+                focusControl(btnPlayPause)
+            }
+        }
+    }
+
+    private fun updateIntroSkipButtonState() {
+        if (!::btnIntroSkip.isInitialized) return
+        btnIntroSkip.visibility = if (!isLive && !noHistory) View.VISIBLE else View.GONE
+        btnIntroSkip.isSelected = false
+    }
+
+    private fun formatSecMmSs(sec: Int): String {
+        val clamped = sec.coerceAtLeast(0)
+        val h = clamped / 3600
+        val m = (clamped % 3600) / 60
+        val s = clamped % 60
+        return if (h > 0) String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.ROOT, "%02d:%02d", m, s)
+    }
+
+    private fun onUserSeek(prevPosMs: Long, targetPosMs: Long, explicitBackward: Boolean = false) {
+        if (::introEditorOverlay.isInitialized && introEditorOverlay.visibility == View.VISIBLE) return
+        if (explicitBackward || targetPosMs < prevPosMs - 1500L) {
+            openingAutoSkipSuppressedByRewind = true
+            if (activeSkipOffer?.isNextEpisode == false) {
+                hideSkipOffer()
+            }
+        }
+    }
+
+    // ── Translucent Series Intro Editor Overlay ──
+
+    private fun makeIntroBtn(
+        label: String,
+        primary: Boolean = false,
+        textSizeSp: Float = 12.5f,
+        padH: Int = 10,
+        padV: Int = 8,
+    ): TextView = TextView(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        typeface = ThemeEngine.typeface(bold = primary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        background = ThemeEngine.buttonSelector(this@PlayerActivity, primary = primary)
+        setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
+        isFocusable = true
+        isFocusableInTouchMode = false
+        isClickable = true
+        setOnFocusChangeListener { v, hasFocus ->
+            (v as? TextView)?.setTextColor(ThemeEngine.focusedTextColor(hasFocus, v.isSelected))
+        }
+    }
+
+    private fun stopIntroHoldRepeat() {
+        introHoldRunnable?.let { handler.removeCallbacks(it) }
+        introHoldRunnable = null
+        introHoldActiveView = null
+    }
+
+    private fun startIntroHoldRepeat(target: View, onStep: (Int) -> Unit) {
+        stopIntroHoldRepeat()
+        introHoldActiveView = target
+        introHoldStartRealMs = android.os.SystemClock.elapsedRealtime()
+        onStep(1)
+        val r = object : Runnable {
+            override fun run() {
+                if (introHoldActiveView !== target || introEditorOverlay.visibility != View.VISIBLE) {
+                    stopIntroHoldRepeat()
+                    return
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - introHoldStartRealMs
+                val step = when {
+                    elapsed >= 2200L -> 10
+                    elapsed >= 1000L -> 5
+                    else -> 1
+                }
+                onStep(step)
+                handler.postDelayed(this, 85L)
+            }
+        }
+        introHoldRunnable = r
+        handler.postDelayed(r, 350L)
+    }
+
+    private fun attachIntroHoldButton(btn: View, onStep: (Int) -> Unit) {
+        introHoldStepHandlers[btn] = onStep
+        btn.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    focusControl(v)
+                    startIntroHoldRepeat(v, onStep)
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    stopIntroHoldRepeat()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun getActiveDraftStartSec(): Int =
+        if (introEditorIsPreviewTab) introDraftPreviewStartSec else introDraftIntroStartSec
+
+    private fun getActiveDraftEndSec(): Int =
+        if (introEditorIsPreviewTab) introDraftPreviewEndSec else introDraftIntroEndSec
+
+    private fun setActiveDraftStartSec(sec: Int) {
+        if (introEditorIsPreviewTab) introDraftPreviewStartSec = sec else introDraftIntroStartSec = sec
+    }
+
+    private fun setActiveDraftEndSec(sec: Int) {
+        if (introEditorIsPreviewTab) introDraftPreviewEndSec = sec else introDraftIntroEndSec = sec
+    }
+
+    private fun activeTabDisplayName(): String =
+        getString(if (introEditorIsPreviewTab) R.string.player_manual_tab_preview else R.string.player_manual_tab_intro)
+
+    private fun adjustIntroDraftStart(deltaSec: Int) {
+        val durSec = ((player?.duration?.coerceAtLeast(0L) ?: 0L) / 1000L).toInt()
+        val maxSec = if (durSec > 10) (durSec - 1) else 7200
+        setActiveDraftStartSec((getActiveDraftStartSec() + deltaSec).coerceIn(0, maxSec))
+        refreshIntroEditorUi()
+    }
+
+    private fun adjustIntroDraftEnd(deltaSec: Int) {
+        val durSec = ((player?.duration?.coerceAtLeast(0L) ?: 0L) / 1000L).toInt()
+        val maxSec = if (durSec > 10) durSec else 7200
+        setActiveDraftEndSec((getActiveDraftEndSec() + deltaSec).coerceIn(0, maxSec))
+        refreshIntroEditorUi()
+    }
+
+    private fun introEditorSeekBy(deltaMs: Long) {
+        val exo = player ?: return
+        if (!exo.isCurrentMediaItemSeekable) return
+        val maxDur = exo.duration.coerceAtLeast(0L)
+        val cur = exo.currentPosition.coerceAtLeast(0L)
+        val target = if (maxDur > 0L) (cur + deltaMs).coerceIn(0L, maxDur) else (cur + deltaMs).coerceAtLeast(0L)
+        exo.seekTo(target)
+        refreshIntroEditorPos(target, maxDur)
+    }
+
+    private fun updateIntroNavPlayPauseLabel(isPlaying: Boolean) {
+        introNavPlayPauseBtn.text = if (isPlaying) {
+            "⏸ ${getString(R.string.player_btn_pause)}"
+        } else {
+            "▶ ${getString(R.string.player_btn_play)}"
+        }
+    }
+
+    private fun refreshIntroEditorPos(posMs: Long, durMs: Long) {
+        if (!::introEditorPosTv.isInitialized) return
+        val curStr = formatMs(posMs.coerceAtLeast(0L))
+        val durStr = if (durMs > 0L) formatMs(durMs) else "--:--"
+        introEditorPosTv.text = getString(R.string.player_manual_current_pos, curStr, durStr)
+    }
+
+    private fun switchIntroEditorTab(previewTab: Boolean) {
+        if (introEditorIsPreviewTab == previewTab) return
+        stopIntroHoldRepeat()
+        introEditorIsPreviewTab = previewTab
+        refreshIntroEditorUi()
+    }
+
+    private fun updateSliderTabVisual(tabBtn: TextView, active: Boolean, hasFocus: Boolean) {
+        val t = ThemeEngine.tokens
+        tabBtn.isSelected = active
+        tabBtn.typeface = ThemeEngine.typeface(bold = active)
+        tabBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(9).toFloat()
+            when {
+                active && hasFocus -> {
+                    setColor(t.accent)
+                    setStroke(dp(2).coerceAtLeast(2), Color.WHITE)
+                }
+                active -> {
+                    setColor(t.accent)
+                }
+                hasFocus -> {
+                    setColor(Color.parseColor("#33FFFFFF"))
+                    setStroke(dp(2).coerceAtLeast(2), Color.WHITE)
+                }
+                else -> {
+                    setColor(Color.TRANSPARENT)
+                }
+            }
+        }
+        tabBtn.setTextColor(
+            when {
+                active -> Color.WHITE
+                hasFocus -> Color.WHITE
+                else -> Color.parseColor("#B3FFFFFF")
+            },
+        )
+    }
+
+    private fun refreshIntroEditorUi() {
+        if (!::introStartValTv.isInitialized) return
+        val t = ThemeEngine.tokens
+
+        // Update top slider switch visual state & dot indicator for configured ranges
+        val introHas = ManualIntroRange(introDraftIntroStartSec, introDraftIntroEndSec).isValid()
+        val previewHas = ManualIntroRange(introDraftPreviewStartSec, introDraftPreviewEndSec).isValid()
+        val introLabel = getString(R.string.player_manual_tab_intro)
+        val previewLabel = getString(R.string.player_manual_tab_preview)
+        introEditorTabIntroBtn.text = if (introHas) "● $introLabel" else introLabel
+        introEditorTabPreviewBtn.text = if (previewHas) "● $previewLabel" else previewLabel
+        updateSliderTabVisual(introEditorTabIntroBtn, active = !introEditorIsPreviewTab, hasFocus = introEditorTabIntroBtn.hasFocus())
+        updateSliderTabVisual(introEditorTabPreviewBtn, active = introEditorIsPreviewTab, hasFocus = introEditorTabPreviewBtn.hasFocus())
+
+        // Explanatory caption directly below the slider
+        introEditorExplainTv.text = getString(
+            if (introEditorIsPreviewTab) R.string.player_manual_preview_explain else R.string.player_manual_intro_explain,
+        )
+
+        // Update column headers for active tab
+        introStartHeaderTv.text = getString(
+            if (introEditorIsPreviewTab) R.string.player_manual_preview_start else R.string.player_manual_intro_start,
+        )
+        introEndHeaderTv.text = getString(
+            if (introEditorIsPreviewTab) R.string.player_manual_preview_end else R.string.player_manual_intro_end,
+        )
+
+        val startSec = getActiveDraftStartSec()
+        val endSec = getActiveDraftEndSec()
+        introStartValTv.text = formatSecMmSs(startSec)
+        introEndValTv.text = formatSecMmSs(endSec)
+
+        val candidate = ManualIntroRange(startSec, endSec)
+        if (candidate.isValid()) {
+            introEditorSummaryTv.text = getString(
+                R.string.player_manual_intro_range_len,
+                activeTabDisplayName(),
+                formatSecMmSs(candidate.startSec),
+                formatSecMmSs(candidate.endSec),
+                candidate.lengthSec,
+            )
+            introEditorSummaryTv.setTextColor(t.accent)
+        } else if (startSec == 0 && endSec == 0) {
+            introEditorSummaryTv.text = "${activeTabDisplayName()}: ${getString(R.string.player_manual_intro_not_set)}"
+            introEditorSummaryTv.setTextColor(t.text3)
+        } else {
+            introEditorSummaryTv.text = getString(R.string.player_manual_intro_invalid_range)
+            introEditorSummaryTv.setTextColor(t.danger)
+        }
+    }
+
+    private fun openIntroTimeTextInput(isStart: Boolean, anchor: View) {
+        stopIntroHoldRepeat()
+        val initial = formatSecMmSs(if (isStart) getActiveDraftStartSec() else getActiveDraftEndSec())
+        val dlgTitle = getString(
+            if (introEditorIsPreviewTab) {
+                if (isStart) R.string.player_manual_preview_start else R.string.player_manual_preview_end
+            } else {
+                if (isStart) R.string.player_manual_intro_start else R.string.player_manual_intro_end
+            },
+        )
+        val dlg = FocusTrapDialog.showInput(
+            activity = this,
+            title = dlgTitle,
+            hint = getString(R.string.player_manual_intro_edit_hint),
+            initialValue = initial,
+        ) { raw ->
+            val parsed = SkipSegmentsEngine.parseTimeInputToSec(raw)
+            if (parsed == null) {
+                pulse(getString(R.string.player_manual_intro_invalid_time))
+            } else {
+                val durSec = ((player?.duration?.coerceAtLeast(0L) ?: 0L) / 1000L).toInt()
+                val maxSec = if (durSec > 10) durSec else 7200
+                if (isStart) {
+                    setActiveDraftStartSec(parsed.coerceIn(0, maxSec))
+                } else {
+                    setActiveDraftEndSec(parsed.coerceIn(0, maxSec))
+                }
+                refreshIntroEditorUi()
+            }
+        }
+        trackDialog(dlg) {
+            if (introEditorOverlay.visibility == View.VISIBLE) {
+                introEditorPanel.post { focusControl(anchor) }
+            }
+        }
+    }
+
+    private fun buildIntroEditorOverlay() {
+        val t = ThemeEngine.tokens
+        introEditorRows.clear()
+        introHoldStepHandlers.clear()
+        introNavSeekButtons.clear()
+
+        introEditorOverlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+
+        val screenW = resources.displayMetrics.widthPixels
+        val panelW = dp(780).coerceAtMost((screenW - dp(32)).coerceAtLeast(dp(420)))
+        introEditorPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B00B111C"))
+                setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#55FFFFFF"))
+                cornerRadius = dp(14).toFloat()
+            }
+            setPadding(dp(18), dp(10), dp(18), dp(12))
+            isClickable = true
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+
+        // Very top: Pill Slider Switcher ([ Заставка | Превью ])
+        val sliderTrack = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#88060A12"))
+                setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#44FFFFFF"))
+                cornerRadius = dp(12).toFloat()
+            }
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        fun makeSliderSegment(label: String, isPreview: Boolean): TextView = TextView(this).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            isFocusable = true
+            isFocusableInTouchMode = false
+            isClickable = true
+            setOnClickListener { switchIntroEditorTab(previewTab = isPreview) }
+            setOnFocusChangeListener { v, hasFocus ->
+                val active = if (isPreview) introEditorIsPreviewTab else !introEditorIsPreviewTab
+                updateSliderTabVisual(v as TextView, active = active, hasFocus = hasFocus)
+            }
+        }
+        introEditorTabIntroBtn = makeSliderSegment(getString(R.string.player_manual_tab_intro), isPreview = false)
+        introEditorTabPreviewBtn = makeSliderSegment(getString(R.string.player_manual_tab_preview), isPreview = true)
+        sliderTrack.addView(introEditorTabIntroBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        sliderTrack.addView(introEditorTabPreviewBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(3)
+        })
+        introEditorPanel.addView(
+            sliderTrack,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            },
+        )
+
+        // Explanatory caption + current configured range summary directly under the slider
+        introEditorExplainTv = TextView(this).apply {
+            text = getString(R.string.player_manual_intro_explain)
+            setTextColor(Color.parseColor("#CCFFFFFF"))
+            typeface = ThemeEngine.typeface()
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        introEditorPanel.addView(
+            introEditorExplainTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(3)
+            },
+        )
+        introEditorSummaryTv = TextView(this).apply {
+            setTextColor(t.accent)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        introEditorPanel.addView(
+            introEditorSummaryTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            },
+        )
+
+        // Top 2-column split: Start | End
+        val columnsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun makeTimeEditBox(): TextView = TextView(this).apply {
+            text = "00:00"
+            setTextColor(Color.WHITE)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            gravity = Gravity.CENTER
+            background = ThemeEngine.buttonSelector(this@PlayerActivity, primary = false)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            isFocusable = true
+            isFocusableInTouchMode = false
+            isClickable = true
+            setOnFocusChangeListener { v, hasFocus ->
+                (v as? TextView)?.setTextColor(ThemeEngine.focusedTextColor(hasFocus, v.isSelected))
+            }
+        }
+
+        // Left column: Start
+        val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        introStartHeaderTv = TextView(this).apply {
+            text = getString(R.string.player_manual_intro_start)
+            setTextColor(Color.parseColor("#D9FFFFFF"))
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(5))
+        }
+        val btnSetStartNow = makeIntroBtn(getString(R.string.player_manual_intro_set_current), textSizeSp = 12.5f).apply {
+            setOnClickListener {
+                val curSec = ((player?.currentPosition?.coerceAtLeast(0L) ?: 0L) / 1000L).toInt()
+                setActiveDraftStartSec(curSec)
+                refreshIntroEditorUi()
+            }
+        }
+        val startTimeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnStartMinus = makeIntroBtn("−", textSizeSp = 16f, padH = 12, padV = 6)
+        introStartValTv = makeTimeEditBox()
+        val btnStartPlus = makeIntroBtn("+", textSizeSp = 16f, padH = 12, padV = 6)
+        attachIntroHoldButton(btnStartMinus) { step -> adjustIntroDraftStart(-step) }
+        attachIntroHoldButton(btnStartPlus) { step -> adjustIntroDraftStart(step) }
+        introStartValTv.setOnClickListener { openIntroTimeTextInput(isStart = true, anchor = introStartValTv) }
+        startTimeRow.addView(btnStartMinus, LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+        startTimeRow.addView(introStartValTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(6); marginEnd = dp(6)
+        })
+        startTimeRow.addView(btnStartPlus, LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+        leftCol.addView(introStartHeaderTv)
+        leftCol.addView(btnSetStartNow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(6)
+        })
+        leftCol.addView(startTimeRow)
+
+        val vDivider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#44FFFFFF"))
+        }
+
+        // Right column: End
+        val rightCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        introEndHeaderTv = TextView(this).apply {
+            text = getString(R.string.player_manual_intro_end)
+            setTextColor(Color.parseColor("#D9FFFFFF"))
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(5))
+        }
+        val btnSetEndNow = makeIntroBtn(getString(R.string.player_manual_intro_set_current), textSizeSp = 12.5f).apply {
+            setOnClickListener {
+                val curSec = ((player?.currentPosition?.coerceAtLeast(0L) ?: 0L) / 1000L).toInt()
+                setActiveDraftEndSec(curSec)
+                refreshIntroEditorUi()
+            }
+        }
+        val endTimeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnEndMinus = makeIntroBtn("−", textSizeSp = 16f, padH = 12, padV = 6)
+        introEndValTv = makeTimeEditBox()
+        val btnEndPlus = makeIntroBtn("+", textSizeSp = 16f, padH = 12, padV = 6)
+        attachIntroHoldButton(btnEndMinus) { step -> adjustIntroDraftEnd(-step) }
+        attachIntroHoldButton(btnEndPlus) { step -> adjustIntroDraftEnd(step) }
+        introEndValTv.setOnClickListener { openIntroTimeTextInput(isStart = false, anchor = introEndValTv) }
+        endTimeRow.addView(btnEndMinus, LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+        endTimeRow.addView(introEndValTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(6); marginEnd = dp(6)
+        })
+        endTimeRow.addView(btnEndPlus, LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+        rightCol.addView(introEndHeaderTv)
+        rightCol.addView(btnSetEndNow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(6)
+        })
+        rightCol.addView(endTimeRow)
+
+        columnsRow.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        columnsRow.addView(vDivider, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            marginStart = dp(12); marginEnd = dp(12)
+        })
+        columnsRow.addView(rightCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        introEditorPanel.addView(columnsRow)
+
+        val hDiv1 = View(this).apply { setBackgroundColor(Color.parseColor("#33FFFFFF")) }
+        introEditorPanel.addView(hDiv1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
+            topMargin = dp(9); bottomMargin = dp(7)
+        })
+
+        // Prominent live current position pill right above navigation bar
+        introEditorPosTv = TextView(this).apply {
+            text = getString(R.string.player_manual_current_pos, "00:00", "--:--")
+            setTextColor(Color.WHITE)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#88060A12"))
+                setStroke(dp(1).coerceAtLeast(1), ThemeEngine.blendAlpha(t.accent, 0.55f))
+                cornerRadius = dp(8).toFloat()
+            }
+            setPadding(dp(16), dp(5), dp(16), dp(5))
+        }
+        introEditorPanel.addView(
+            introEditorPosTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            },
+        )
+
+        // Navigation bar: -30c <<< | -10c << | -5c < | Play/Pause | > +5c | >> +10c | >>> +30c
+        val secUnit = getString(R.string.sub_sec)
+        val navRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val bM30 = makeIntroBtn("−30$secUnit <<<", textSizeSp = 12f, padH = 6, padV = 8).apply {
+            setOnClickListener { introEditorSeekBy(-30_000L) }
+        }
+        val bM10 = makeIntroBtn("−10$secUnit <<", textSizeSp = 12f, padH = 6, padV = 8).apply {
+            setOnClickListener { introEditorSeekBy(-10_000L) }
+        }
+        val bM5 = makeIntroBtn("−5$secUnit <", textSizeSp = 12f, padH = 6, padV = 8).apply {
+            setOnClickListener { introEditorSeekBy(-5_000L) }
+        }
+        introNavPlayPauseBtn = makeIntroBtn("⏸ ${getString(R.string.player_btn_pause)}", textSizeSp = 12.5f, padH = 8, padV = 8).apply {
+            setOnClickListener {
+                val exo = player ?: return@setOnClickListener
+                exo.playWhenReady = !exo.playWhenReady
+                updateIntroNavPlayPauseLabel(exo.playWhenReady)
+            }
+        }
+        val bP5 = makeIntroBtn("> +5$secUnit", textSizeSp = 12f, padH = 6, padV = 8).apply {
+            setOnClickListener { introEditorSeekBy(5_000L) }
+        }
+        val bP10 = makeIntroBtn(">> +10$secUnit", textSizeSp = 12f, padH = 6, padV = 8).apply {
+            setOnClickListener { introEditorSeekBy(10_000L) }
+        }
+        val bP30 = makeIntroBtn(">>> +30$secUnit", textSizeSp = 12f, padH = 6, padV = 8).apply {
+            setOnClickListener { introEditorSeekBy(30_000L) }
+        }
+        introNavSeekButtons.addAll(listOf(bM30, bM10, bM5, bP5, bP10, bP30))
+        val navButtons = listOf(bM30, bM10, bM5, introNavPlayPauseBtn, bP5, bP10, bP30)
+        navButtons.forEachIndexed { idx, v ->
+            val weight = if (v === introNavPlayPauseBtn) 1.35f else 1f
+            navRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
+                if (idx > 0) marginStart = dp(5)
+            })
+        }
+        introEditorPanel.addView(navRow)
+
+        val hDiv2 = View(this).apply { setBackgroundColor(Color.parseColor("#33FFFFFF")) }
+        introEditorPanel.addView(hDiv2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
+            topMargin = dp(9); bottomMargin = dp(9)
+        })
+
+        // Bottom actions: Run Test (primary) | Save | Reset | Close
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnRunTest = makeIntroBtn("▶ ${getString(R.string.player_manual_intro_run_test)}", primary = true, textSizeSp = 13f).apply {
+            setOnClickListener { runManualIntroTest() }
+        }
+        val btnSave = makeIntroBtn(getString(R.string.player_manual_intro_save), textSizeSp = 13f).apply {
+            setOnClickListener { saveManualIntroAndClose() }
+        }
+        val btnReset = makeIntroBtn(getString(R.string.player_manual_intro_reset), textSizeSp = 13f).apply {
+            setOnClickListener { resetManualIntro() }
+        }
+        val btnClose = makeIntroBtn(getString(R.string.common_close), textSizeSp = 13f).apply {
+            setOnClickListener { closeIntroEditor(restoreOsd = true) }
+        }
+        actionsRow.addView(btnRunTest, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f))
+        actionsRow.addView(btnSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        actionsRow.addView(btnReset, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        actionsRow.addView(btnClose, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        introEditorPanel.addView(actionsRow)
+
+        introEditorRows.add(listOf(introEditorTabIntroBtn, introEditorTabPreviewBtn))
+        introEditorRows.add(listOf(btnSetStartNow, btnSetEndNow))
+        introEditorRows.add(listOf(btnStartMinus, introStartValTv, btnStartPlus, btnEndMinus, introEndValTv, btnEndPlus))
+        introEditorRows.add(navButtons)
+        introEditorRows.add(listOf(btnRunTest, btnSave, btnReset, btnClose))
+
+        introEditorOverlay.addView(
+            introEditorPanel,
+            FrameLayout.LayoutParams(panelW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(16)
+            },
+        )
+        root.addView(introEditorOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun openManualIntroDialog() {
+        if (isLive || noHistory) return
+        ensureSeriesSkipKey()
+        infoPanel.visibility = View.GONE
+        drawerOverlay.visibility = View.GONE
+        chaptersDrawerOverlay.visibility = View.GONE
+        subSettingsOverlay.visibility = View.GONE
+        subPreviewTv.visibility = View.GONE
+        setOsdVisible(false)
+        hideSkipOffer()
+
+        // Pre-fill Intro & Preview/Recap from saved manual ranges, else existing auto segments if present
+        val existingIntro = manualSeriesSkipRanges.intro
+            ?: mergedSkipSegments.firstOrNull { it.kind == SkipKind.INTRO }?.let { seg ->
+                val end = seg.endSec?.toInt() ?: 0
+                if (end > seg.startSec.toInt()) ManualIntroRange(seg.startSec.toInt(), end) else null
+            }
+        val existingPreview = manualSeriesSkipRanges.preview
+            ?: mergedSkipSegments.firstOrNull {
+                (it.kind == SkipKind.PREVIEW || it.kind == SkipKind.RECAP) && (it.endSec ?: 0.0) > it.startSec
+            }?.let { seg ->
+                val durSec = (player?.duration?.coerceAtLeast(0L) ?: 0L) / 1000.0
+                if (durSec <= 0.0 || seg.startSec < durSec * 0.45) {
+                    ManualIntroRange(seg.startSec.toInt(), (seg.endSec ?: 0.0).toInt())
+                } else null
+            }
+
+        introEditorIsPreviewTab = false
+        introDraftIntroStartSec = existingIntro?.startSec ?: 0
+        introDraftIntroEndSec = existingIntro?.endSec ?: 0
+        introDraftPreviewStartSec = existingPreview?.startSec ?: 0
+        introDraftPreviewEndSec = existingPreview?.endSec ?: 0
+
+        // Enable exact seeking while frame-hunting inside the editor
+        try { player?.setSeekParameters(SeekParameters.EXACT) } catch (_: Throwable) {}
+        val exo = player
+        refreshIntroEditorPos(exo?.currentPosition?.coerceAtLeast(0L) ?: 0L, exo?.duration?.coerceAtLeast(0L) ?: 0L)
+        updateIntroNavPlayPauseLabel(exo?.playWhenReady == true)
+        refreshIntroEditorUi()
+
+        introEditorOverlay.visibility = View.VISIBLE
+        val initialTarget = introEditorRows.getOrNull(1)?.firstOrNull() ?: introEditorRows.firstOrNull()?.firstOrNull()
+        introEditorPanel.post {
+            if (introEditorOverlay.visibility == View.VISIBLE) focusControl(initialTarget)
+        }
+    }
+
+    private fun closeIntroEditor(restoreOsd: Boolean) {
+        stopIntroHoldRepeat()
+        try { player?.setSeekParameters(SeekParameters.DEFAULT) } catch (_: Throwable) {}
+        if (::introEditorOverlay.isInitialized) {
+            introEditorOverlay.visibility = View.GONE
+        }
+        if (restoreOsd) {
+            showOsd(buttonsMode = true, focusTarget = btnIntroSkip)
+        }
+    }
+
+    private fun persistDraftsForActiveTab(): ManualIntroRange? {
+        val activeRange = ManualIntroRange(getActiveDraftStartSec(), getActiveDraftEndSec())
+        if (!activeRange.isValid()) {
+            pulse(getString(R.string.player_manual_intro_invalid_range))
+            return null
+        }
+        val otherIntro = ManualIntroRange(introDraftIntroStartSec, introDraftIntroEndSec).takeIf { it.isValid() }
+        val otherPreview = ManualIntroRange(introDraftPreviewStartSec, introDraftPreviewEndSec).takeIf { it.isValid() }
+        val updated = ManualSeriesSkipRanges(
+            intro = if (!introEditorIsPreviewTab) activeRange else (otherIntro ?: manualSeriesSkipRanges.intro),
+            preview = if (introEditorIsPreviewTab) activeRange else (otherPreview ?: manualSeriesSkipRanges.preview),
+        )
+        val key = ensureSeriesSkipKey()
+        if (updated.intro != null) SkipPrefs.setSkipIntroEnabled(this, true)
+        if (updated.preview != null) SkipPrefs.setSkipPreviewEnabled(this, true)
+        manualSeriesSkipRanges = updated
+        SkipPrefs.setSeriesSkipRanges(this, key, updated)
+        recomputeMergedSkipSegments()
+        updateIntroSkipButtonState()
+        return activeRange
+    }
+
+    private fun saveManualIntroAndClose() {
+        val saved = persistDraftsForActiveTab() ?: return
+        pulse(
+            getString(
+                R.string.player_manual_intro_saved,
+                activeTabDisplayName(),
+                formatSecMmSs(saved.startSec),
+                formatSecMmSs(saved.endSec),
+            ),
+        )
+        closeIntroEditor(restoreOsd = true)
+    }
+
+    private fun resetManualIntro() {
+        val key = ensureSeriesSkipKey()
+        val tabName = activeTabDisplayName()
+        if (introEditorIsPreviewTab) {
+            introDraftPreviewStartSec = 0
+            introDraftPreviewEndSec = 0
+            manualSeriesSkipRanges = manualSeriesSkipRanges.copy(preview = null)
+        } else {
+            introDraftIntroStartSec = 0
+            introDraftIntroEndSec = 0
+            manualSeriesSkipRanges = manualSeriesSkipRanges.copy(intro = null)
+        }
+        SkipPrefs.setSeriesSkipRanges(this, key, manualSeriesSkipRanges)
+        recomputeMergedSkipSegments()
+        updateIntroSkipButtonState()
+        refreshIntroEditorUi()
+        pulse(getString(R.string.player_manual_intro_cleared, tabName))
+    }
+
+    private fun runManualIntroTest() {
+        val activeRange = persistDraftsForActiveTab() ?: return
+        val tabName = activeTabDisplayName()
+
+        closeIntroEditor(restoreOsd = false)
+        setOsdVisible(false)
+
+        // Reset skip suppression specifically for this test run so the skip button is guaranteed to demonstrate itself
+        openingAutoSkipSuppressedByRewind = false
+        previewTestOverride = introEditorIsPreviewTab
+        val it = handledOrDismissedSkipKeys.keys.iterator()
+        while (it.hasNext()) {
+            if (it.next().startsWith("win:")) it.remove()
+        }
+        hideSkipOffer()
+
+        val testStartSec = (activeRange.startSec - 25).coerceAtLeast(0)
+        val exo = player
+        if (exo != null) {
+            exo.seekTo(testStartSec * 1000L)
+            exo.playWhenReady = true
+        }
+        updateProgressAndStats()
+        pulse(
+            getString(
+                R.string.player_manual_intro_test_started,
+                tabName,
+                formatSecMmSs(testStartSec),
+                formatSecMmSs(activeRange.startSec),
+                formatSecMmSs(activeRange.endSec),
+            ),
+        )
+    }
+
+    private fun loadChaptersAndSkipSegments() {
+        if (isLive || noHistory || streamUrl.isBlank()) {
+            resetChaptersAndSkipState()
+            return
+        }
+        val targetUrl = streamUrl
+        if (loadedMetaUrl == targetUrl && segmentsLoadJob != null) return
+        loadedMetaUrl = targetUrl
+        segmentsLoadJob?.cancel()
+
+        val headersMap = mutableMapOf<String, String>()
+        try {
+            val hObj = JSONObject(headersJson)
+            val it = hObj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = hObj.optString(k, "")
+                if (v.isNotEmpty()) headersMap[k] = v
+            }
+        } catch (_: Throwable) {}
+
+        val itemObj = try { JSONObject(itemJson) } catch (_: Throwable) { JSONObject() }
+        val imdbId = itemObj.optString("imdbId", "").ifBlank { itemObj.optString("imdb_id", "") }.trim()
+        val origTitle = itemObj.optString("origTitle", "").ifBlank { itemObj.optString("originalTitle", "") }.trim()
+        val seriesTitle = itemObj.optString("seriesTitle", "").trim()
+        val rawTitle = seriesTitle.ifBlank { title.ifBlank { itemObj.optString("name", "") } }
+        val yearStr = itemObj.optString("year", "").trim()
+        val yearInt = Regex("""\d{4}""").find(yearStr)?.value?.toIntOrNull()
+        val kindStr = itemObj.optString("kind", "").lowercase(Locale.ROOT)
+        val catKindStr = itemObj.optString("catalogKind", "").lowercase(Locale.ROOT)
+        val genreStr = itemObj.optString("genre", "").lowercase(Locale.ROOT)
+        val srcLower = sourceName.lowercase(Locale.ROOT)
+        val isAnime = kindStr.contains("anime") ||
+            catKindStr.contains("anime") ||
+            genreStr.contains("аниме") ||
+            genreStr.contains("anime") ||
+            srcLower.contains("anime") ||
+            srcLower.contains("anilibria")
+        val parsedEp = SkipSegmentsEngine.parseEpisodeFromTitle(title, queueItems.size)
+            ?: SkipSegmentsEngine.parseEpisodeFromTitle(itemObj.optString("name", ""), queueItems.size)
+        val season = parsedEp?.season ?: itemObj.optInt("season", 0)
+        val episode = parsedEp?.episode ?: itemObj.optInt("episode", 0)
+        currentSeasonNum = season
+        currentEpisodeNum = episode
+        val isSeries = (season > 0 && episode > 0) ||
+            queueItems.size > 1 ||
+            kindStr.contains("series") ||
+            catKindStr.contains("series") ||
+            isAnime
+
+        currentSeriesSkipKey = resolveSeriesSkipKey(itemObj, imdbId)
+        manualSeriesSkipRanges = SkipPrefs.getSeriesSkipRanges(this, currentSeriesSkipKey)
+        updateIntroSkipButtonState()
+        recomputeMergedSkipSegments()
+
+        segmentsLoadJob = scope.launch {
+            // Child 1: MKV Chapters over HTTP Range (fast local/HTTP probe — feeds both Chapters UI and Skip priority 1)
+            launch {
+                val chapters = withContext(Dispatchers.IO) {
+                    MkvChaptersParser.fetchMkvChapters(okHttpClient, targetUrl, headersMap)
+                }
+                if (streamUrl != targetUrl) return@launch
+                if (chapters.isEmpty()) {
+                    mkvProbeFinishedEmpty = true
+                    if (player?.playbackState == Player.STATE_READY && !mkvRetryAfterReadyDone) {
+                        mkvRetryAfterReadyDone = true
+                        retryMkvChaptersAfterReady()
+                    }
+                    return@launch
+                }
+                applyLoadedMkvChapters(chapters)
+            }
+
+            // Child 2: Remote skip DBs (TheIntroDB v3/v2 + IntroDB + SkipDB + AniSkip in parallel)
+            launch {
+                val durSec = (player?.duration?.coerceAtLeast(0L) ?: 0L) / 1000.0
+                val remote = SkipSegmentsEngine.fetchRemoteSkipSegments(
+                    httpClient = okHttpClient,
+                    imdbId = imdbId,
+                    title = rawTitle,
+                    origTitle = origTitle,
+                    year = yearInt,
+                    season = season,
+                    episode = episode,
+                    isSeries = isSeries,
+                    isAnime = isAnime,
+                    durationSec = durSec,
+                )
+                if (streamUrl != targetUrl) return@launch
+                remoteSkipSegments = remote
+                recomputeMergedSkipSegments()
+                try {
+                    android.util.Log.i("SmartSkip", "remote segments=${remote.size} imdb=$imdbId anime=$isAnime S${season}E${episode} manual=$manualSeriesSkipRanges -> $remote")
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun applyLoadedMkvChapters(chapters: List<MkvChapterInfo>) {
+        mkvChapters = chapters
+        val durMs = player?.duration?.coerceAtLeast(0L) ?: 0L
+        val durSec = durMs / 1000.0
+        mkvSkipSegments = SkipSegmentsEngine.extractSkipSegmentsFromChapters(chapters, durSec)
+        recomputeMergedSkipSegments()
+        updateChapterUi(player?.currentPosition?.coerceAtLeast(0L) ?: 0L, durMs)
+    }
+
+    private fun retryMkvChaptersAfterReady() {
+        val targetUrl = streamUrl
+        if (targetUrl.isBlank() || isLive || noHistory) return
+        val headersMap = mutableMapOf<String, String>()
+        try {
+            val hObj = JSONObject(headersJson)
+            val it = hObj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = hObj.optString(k, "")
+                if (v.isNotEmpty()) headersMap[k] = v
+            }
+        } catch (_: Throwable) {}
+        scope.launch {
+            kotlinx.coroutines.delay(1500L)
+            if (streamUrl != targetUrl || mkvChapters.isNotEmpty()) return@launch
+            val chapters = withContext(Dispatchers.IO) {
+                MkvChaptersParser.fetchMkvChapters(okHttpClient, targetUrl, headersMap)
+            }
+            if (streamUrl != targetUrl || chapters.isEmpty()) return@launch
+            applyLoadedMkvChapters(chapters)
+        }
+    }
+
+    private fun findActiveChapterIndex(posSec: Double): Int {
+        if (mkvChapters.isEmpty()) return -1
+        var activeIdx = 0
+        for (i in mkvChapters.indices) {
+            if (mkvChapters[i].startSec <= posSec + 0.5) {
+                activeIdx = i
+            } else {
+                break
+            }
+        }
+        return activeIdx
+    }
+
+    private fun updateChapterUi(posMs: Long, durMs: Long) {
+        if (mkvChapters.size < 2 || isLive || durMs <= 0L) {
+            btnChapters.visibility = View.GONE
+            chapterPillTv.visibility = View.GONE
+            chapterTicksContainer.visibility = View.GONE
+            return
+        }
+        btnChapters.visibility = View.VISIBLE
+        val durSec = durMs / 1000.0
+        val posSec = posMs / 1000.0
+        val activeIdx = findActiveChapterIndex(posSec)
+        if (activeIdx in mkvChapters.indices) {
+            val ch = mkvChapters[activeIdx]
+            val chTitle = ch.title.ifBlank { getString(R.string.player_chapter_num, activeIdx + 1) }
+            chapterPillTv.text = "${activeIdx + 1}/${mkvChapters.size} · $chTitle"
+            chapterPillTv.visibility = View.VISIBLE
+        }
+
+        val trackW = seekTrack.width
+        if (trackW > 0) {
+            if (trackW != lastChapterTicksTrackW || durMs != lastChapterTicksDurMs || mkvChapters.size != lastChapterTicksCount) {
+                lastChapterTicksTrackW = trackW
+                lastChapterTicksDurMs = durMs
+                lastChapterTicksCount = mkvChapters.size
+                chapterTicksContainer.removeAllViews()
+                val tickW = dp(2).coerceAtLeast(2)
+                for (ch in mkvChapters) {
+                    if (ch.startSec <= 1.0 || ch.startSec >= durSec - 1.0) continue
+                    val x = ((ch.startSec / durSec) * trackW.toDouble()).toInt()
+                    val tick = View(this).apply {
+                        setBackgroundColor(Color.parseColor("#B3FFFFFF"))
+                        translationX = (x - tickW / 2).coerceIn(0, (trackW - tickW).coerceAtLeast(0)).toFloat()
+                    }
+                    chapterTicksContainer.addView(tick, FrameLayout.LayoutParams(tickW, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+            }
+            chapterTicksContainer.visibility = if (chapterTicksContainer.childCount > 0) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun openChaptersDrawer() {
+        if (mkvChapters.size < 2 || isLive) return
+        if (chaptersDrawerOverlay.visibility == View.VISIBLE) {
+            closeChaptersDrawer(keepOsd = true)
+            return
+        }
+        infoPanel.visibility = View.GONE
+        drawerOverlay.visibility = View.GONE
+        subSettingsOverlay.visibility = View.GONE
+        subPreviewTv.visibility = View.GONE
+        handler.removeCallbacks(hideOsdRunnable)
+
+        val t = ThemeEngine.tokens
+        val curSec = (player?.currentPosition?.coerceAtLeast(0L) ?: 0L) / 1000.0
+        val activeIdx = findActiveChapterIndex(curSec)
+        chaptersDrawerTitleTv.text = getString(R.string.player_chapters_title, mkvChapters.size)
+        chaptersDrawerList.removeAllViews()
+
+        var activeRowView: View? = null
+        mkvChapters.forEachIndexed { idx, ch ->
+            val isCur = idx == activeIdx
+            val chTitle = ch.title.ifBlank { getString(R.string.player_chapter_num, idx + 1) }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = true
+                isClickable = true
+                isSelected = isCur
+                background = ThemeEngine.buttonSelector(this@PlayerActivity, primary = false)
+                setPadding(dp(10), dp(10), dp(12), dp(10))
+                setOnClickListener {
+                    val prevPosMs = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                    val targetMs = (ch.startSec * 1000.0).toLong().coerceAtLeast(0L)
+                    onUserSeek(prevPosMs, targetMs)
+                    player?.seekTo(targetMs)
+                    val durMs = player?.duration?.coerceAtLeast(0L) ?: 0L
+                    updateChapterUi(targetMs, durMs)
+                    closeChaptersDrawer(keepOsd = true)
+                    updateProgressAndStats()
+                    pulse(chTitle)
+                }
+            }
+            val accentBar = View(this).apply {
+                background = GradientDrawable().apply {
+                    setColor(if (isCur) t.accent else Color.TRANSPARENT)
+                    cornerRadius = dp(2).toFloat()
+                }
+            }
+            val titleChTv = TextView(this).apply {
+                text = chTitle
+                setTextColor(if (isCur) Color.WHITE else t.text)
+                typeface = ThemeEngine.typeface(bold = isCur)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val timeChTv = TextView(this).apply {
+                text = formatMs((ch.startSec * 1000.0).toLong())
+                setTextColor(if (isCur) t.accent else t.text3)
+                typeface = ThemeEngine.typeface(bold = isCur)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(10), 0, 0, 0)
+            }
+            row.addView(accentBar, LinearLayout.LayoutParams(dp(3), dp(22)).apply { marginEnd = dp(8) })
+            row.addView(titleChTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(timeChTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            chaptersDrawerList.addView(
+                row,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                },
+            )
+            if (isCur) activeRowView = row
+        }
+
+        chaptersDrawerOverlay.visibility = View.VISIBLE
+        val targetRow = activeRowView ?: FocusTrapDialog.collectFocusables(chaptersDrawerList).firstOrNull()
+        chaptersDrawerScroll.post {
+            if (chaptersDrawerOverlay.visibility != View.VISIBLE || targetRow == null) return@post
+            focusControl(targetRow)
+            scrollChapterRowIntoView(targetRow, center = true)
+        }
+    }
+
+    private fun scrollChapterRowIntoView(row: View, center: Boolean = false) {
+        val scrollH = chaptersDrawerScroll.height
+        if (scrollH <= 0) return
+        val top = row.top
+        val bottom = row.bottom
+        if (center) {
+            val targetY = (top - (scrollH - row.height) / 2).coerceAtLeast(0)
+            chaptersDrawerScroll.scrollTo(0, targetY)
+        } else {
+            val curY = chaptersDrawerScroll.scrollY
+            if (top < curY + dp(8)) {
+                chaptersDrawerScroll.smoothScrollTo(0, (top - dp(8)).coerceAtLeast(0))
+            } else if (bottom > curY + scrollH - dp(8)) {
+                chaptersDrawerScroll.smoothScrollTo(0, (bottom - scrollH + dp(8)).coerceAtLeast(0))
+            }
+        }
+    }
+
+    private fun closeChaptersDrawer(keepOsd: Boolean = true) {
+        chaptersDrawerOverlay.visibility = View.GONE
+        if (keepOsd) {
+            val target = if (btnChapters.visibility == View.VISIBLE) btnChapters else btnPlayPause
+            showOsd(buttonsMode = true, focusTarget = target)
+        } else {
+            resetOsdAutoHide()
+        }
+    }
+
+    private fun hasAnyOverlayBlockingSkip(): Boolean =
+        errorCard.visibility == View.VISIBLE ||
+            subSettingsOverlay.visibility == View.VISIBLE ||
+            (::introEditorOverlay.isInitialized && introEditorOverlay.visibility == View.VISIBLE) ||
+            chaptersDrawerOverlay.visibility == View.VISIBLE ||
+            drawerOverlay.visibility == View.VISIBLE ||
+            infoPanel.visibility == View.VISIBLE ||
+            activeDialogCount > 0
+
+    private fun updateSkipCardPosition() {
+        val lp = skipOverlayCard.layoutParams as? FrameLayout.LayoutParams ?: return
+        val desiredBottom = if (osdVisible) dp(156) else dp(28)
+        if (lp.bottomMargin != desiredBottom) {
+            lp.bottomMargin = desiredBottom
+            skipOverlayCard.layoutParams = lp
+        }
+    }
+
+    private fun evaluateSkipAndNextOffer(posMs: Long, durMs: Long) {
+        if (isLive || noHistory || durMs <= 0L) {
+            if (activeSkipOffer != null) hideSkipOffer()
+            return
+        }
+        val posSec = posMs / 1000.0
+        val durSec = durMs / 1000.0
+
+        val skipPreview = SkipPrefs.isSkipPreviewEnabled(this)
+        val creditsTrigger = SkipSegmentsEngine.resolveCreditsTriggerSec(mergedSkipSegments, durSec, skipPreview)
+        if (nextEpisodeDismissed && posSec < creditsTrigger - 15.0) {
+            nextEpisodeDismissed = false
+        }
+
+        // Validate currently visible offer — reset if user sought outside its window
+        val cur = activeSkipOffer
+        if (cur != null) {
+            val outOfWindow = if (cur.isNextEpisode) {
+                posSec < cur.windowStartSec - 2.0
+            } else {
+                posSec < cur.windowStartSec - 2.0 || posSec >= cur.windowEndSec - 0.5
+            }
+            if (outOfWindow) {
+                hideSkipOffer()
+            } else {
+                return
+            }
+        }
+
+        if (hasAnyOverlayBlockingSkip()) return
+
+        val skipIntro = SkipPrefs.isSkipIntroEnabled(this)
+        val countdownSec = SkipPrefs.getSkipCountdownSec(this)
+        val minIntroSec = SkipPrefs.getSkipMinIntroSec(this)
+
+        // Priority 1: Next Episode card (takes precedence near credits)
+        if (queueItems.size > 1 && !nextEpisodeDismissed && durSec > 60.0 && posSec >= creditsTrigger && posSec < durSec - 1.0) {
+            val nextIdx = getCachedSmartNextIndex()
+            if (nextIdx != null && nextIdx != queueIndex) {
+                val nextKey = "next:$nextIdx"
+                if (!handledOrDismissedSkipKeys.containsKey(nextKey)) {
+                    val nextName = queueItems.getOrNull(nextIdx)?.optString("name").orEmpty()
+                    showSkipOffer(
+                        ActiveSkipOffer(
+                            key = nextKey,
+                            title = getString(R.string.player_next_episode),
+                            subtitle = nextName,
+                            isNextEpisode = true,
+                            windowStartSec = creditsTrigger,
+                            windowEndSec = durSec,
+                            targetNextIdx = nextIdx,
+                        ),
+                        countdownSec = countdownSec,
+                    )
+                    return
+                }
+            }
+        }
+
+        // Priority 2: Opening Skip Windows (intro / recap / preview / recap_intro)
+        // Never re-trigger opening auto-skip in the same episode after the user manually rewound.
+        if (openingAutoSkipSuppressedByRewind) return
+        val effectiveSkipPreview = if (previewTestOverride) {
+            true
+        } else {
+            SkipSegmentsEngine.resolveEffectivePreviewEnabled(
+                skipPreviewEnabled = skipPreview,
+                season = currentSeasonNum,
+                episode = currentEpisodeNum,
+            )
+        }
+        val openingCountdownSec = SkipSegmentsEngine.resolveOpeningCountdownSec(
+            baseCountdownSec = countdownSec,
+            season = currentSeasonNum,
+            episode = currentEpisodeNum,
+            seasonPremiere3xEnabled = SkipPrefs.isSeasonPremiere3xEnabled(this),
+        )
+        val manualMin = listOfNotNull(
+            manualSeriesSkipRanges.intro?.lengthSec?.coerceAtLeast(5),
+            manualSeriesSkipRanges.preview?.lengthSec?.coerceAtLeast(5),
+        ).minOrNull()
+        val effectiveMinIntroSec = if (manualMin != null) minOf(minIntroSec, manualMin) else minIntroSec
+        val windows = SkipSegmentsEngine.resolveSkipWindows(
+            segments = mergedSkipSegments,
+            durationSec = durSec,
+            skipIntroEnabled = skipIntro,
+            skipPreviewEnabled = effectiveSkipPreview,
+            minDurationSec = effectiveMinIntroSec,
+        )
+        for (w in windows) {
+            if (posSec >= w.startSec && posSec < w.endSec - 3.0) {
+                val winKey = "win:${w.kind.name}:${w.startSec.toInt()}"
+                if (handledOrDismissedSkipKeys.containsKey(winKey)) continue
+                val label = when (w.kind) {
+                    SkipWindowKind.INTRO -> getString(R.string.player_skip_intro)
+                    SkipWindowKind.RECAP -> getString(R.string.player_skip_recap)
+                    SkipWindowKind.PREVIEW -> getString(R.string.player_skip_preview)
+                    SkipWindowKind.RECAP_INTRO -> getString(R.string.player_skip_recap_intro)
+                }
+                showSkipOffer(
+                    ActiveSkipOffer(
+                        key = winKey,
+                        title = label,
+                        subtitle = "",
+                        isNextEpisode = false,
+                        windowStartSec = w.startSec,
+                        windowEndSec = w.endSec,
+                    ),
+                    countdownSec = openingCountdownSec,
+                )
+                return
+            }
+        }
+    }
+
+    private fun showSkipOffer(offer: ActiveSkipOffer, countdownSec: Int) {
+        val clampedCountdown = countdownSec.coerceIn(3, 60)
+        activeSkipOffer = offer
+        skipTotalMs = (clampedCountdown * 1000L)
+        skipElapsedMs = 0L
+        skipLastTickRealMs = android.os.SystemClock.elapsedRealtime()
+
+        skipTitleTv.text = offer.title
+        skipTimerTv.text = "$clampedCountdown ${getString(R.string.sub_sec)}"
+        if (offer.subtitle.isNotBlank()) {
+            skipSubtitleTv.text = offer.subtitle
+            skipSubtitleTv.visibility = View.VISIBLE
+        } else {
+            skipSubtitleTv.visibility = View.GONE
+        }
+        skipCancelFill.layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
+        updateSkipCardPosition()
+        skipOverlayCard.visibility = View.VISIBLE
+        skipCancelBtn.post {
+            if (skipOverlayCard.visibility == View.VISIBLE && !hasAnyOverlayBlockingSkip()) {
+                focusControl(skipCancelBtn)
+            }
+        }
+        handler.removeCallbacks(skipTickRunnable)
+        handler.postDelayed(skipTickRunnable, 100L)
+    }
+
+    private fun hideSkipOffer() {
+        handler.removeCallbacks(skipTickRunnable)
+        val wasVisible = skipOverlayCard.visibility == View.VISIBLE
+        if (activeSkipOffer?.isNextEpisode == false) previewTestOverride = false
+        activeSkipOffer = null
+        skipOverlayCard.visibility = View.GONE
+        if (wasVisible && osdVisible && osdButtonsMode && !hasAnyOverlayBlockingSkip()) {
+            focusControl(btnPlayPause)
+        }
+    }
+
+    private fun cancelActiveSkipOffer() {
+        val offer = activeSkipOffer
+        if (offer != null) {
+            handledOrDismissedSkipKeys[offer.key] = offer.windowStartSec
+            if (offer.isNextEpisode) {
+                nextEpisodeDismissed = true
+            }
+        }
+        hideSkipOffer()
+    }
+
+    private fun tickSkipOffer() {
+        val offer = activeSkipOffer ?: return
+        if (skipOverlayCard.visibility != View.VISIBLE) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val dt = (now - skipLastTickRealMs).coerceIn(0L, 250L)
+        skipLastTickRealMs = now
+
+        val exo = player
+        val frozen = exo == null ||
+            !exo.isPlaying ||
+            exo.playbackState == Player.STATE_BUFFERING ||
+            hasAnyOverlayBlockingSkip()
+
+        if (!frozen) {
+            skipElapsedMs = (skipElapsedMs + dt).coerceAtMost(skipTotalMs)
+        }
+
+        val btnW = skipCancelBtn.width
+        if (btnW > 0) {
+            val frac = (skipElapsedMs.toFloat() / skipTotalMs.toFloat()).coerceIn(0f, 1f)
+            val fillW = (btnW * frac).toInt().coerceIn(0, btnW)
+            val lp = skipCancelFill.layoutParams
+            if (lp.width != fillW) {
+                lp.width = fillW
+                skipCancelFill.layoutParams = lp
+            }
+        }
+        val remSec = ceil((skipTotalMs - skipElapsedMs) / 1000.0).toInt().coerceAtLeast(0)
+        skipTimerTv.text = "$remSec ${getString(R.string.sub_sec)}"
+
+        if (skipElapsedMs >= skipTotalMs) {
+            handledOrDismissedSkipKeys[offer.key] = offer.windowStartSec
+            hideSkipOffer()
+            if (offer.isNextEpisode) {
+                if (offer.targetNextIdx in queueItems.indices && offer.targetNextIdx != queueIndex) {
+                    switchQueue(offer.targetNextIdx - queueIndex)
+                }
+            } else {
+                val targetMs = (offer.windowEndSec * 1000.0).toLong().coerceAtLeast(0L)
+                player?.seekTo(targetMs)
+                updateChapterUi(targetMs, player?.duration?.coerceAtLeast(0L) ?: 0L)
+                updateProgressAndStats()
+                pulse(offer.title)
+            }
+            return
+        }
+
+        handler.postDelayed(skipTickRunnable, 100L)
+    }
+
     private fun updateProgressAndStats() {
         val exo = player ?: return
         val pos = exo.currentPosition.coerceAtLeast(0L)
@@ -2266,7 +4118,13 @@ class PlayerActivity : Activity() {
             seekKnob.visibility = View.GONE
         }
 
-        if (System.currentTimeMillis() - lastSavedAtMs > 10_000L && pos > 5_000L && !isLive) {
+        updateChapterUi(pos, dur)
+        if (::introEditorOverlay.isInitialized && introEditorOverlay.visibility == View.VISIBLE) {
+            refreshIntroEditorPos(pos, dur)
+        }
+        evaluateSkipAndNextOffer(pos, dur)
+
+        if (System.currentTimeMillis() - lastSavedAtMs > 10_000L && pos > 5_000L && !isLive && !noHistory) {
             saveProgress(force = false)
         }
 
@@ -2288,7 +4146,7 @@ class PlayerActivity : Activity() {
                         val mb = getString(R.string.player_info_mb)
                         val loadedStr = String.format(Locale.US, "%.1f %s", cacheBytes / (1024.0 * 1024.0), mb)
                         val totalStr = String.format(Locale.US, "%.1f %s", capBytes / (1024.0 * 1024.0), mb)
-                        val spdStr = String.format(Locale.US, "%.1f %s", spdBps / (1024.0 * 1024.0), mb)
+                        val spdStr = formatSpeedUnit(spdBps)
                         val torName = st.optString("name", "").ifBlank { title }
 
                         streamStatTitleTv.text = getString(R.string.player_torrent_buffering)
@@ -2332,7 +4190,7 @@ class PlayerActivity : Activity() {
 
     private fun saveProgress(force: Boolean) {
         val exo = player ?: return
-        if (isLive) return
+        if (isLive || noHistory) return
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val dur = exo.duration.coerceAtLeast(0L)
         if (!force && pos < 5_000L) return
@@ -2380,7 +4238,7 @@ class PlayerActivity : Activity() {
 
     private fun resetOsdAutoHide() {
         handler.removeCallbacks(hideOsdRunnable)
-        if (osdVisible && player?.playWhenReady != false) {
+        if (osdVisible && player?.playWhenReady != false && chaptersDrawerOverlay.visibility != View.VISIBLE) {
             handler.postDelayed(hideOsdRunnable, 6500L)
         }
     }
@@ -2403,14 +4261,19 @@ class PlayerActivity : Activity() {
         buttonsRow.alpha = if (osdButtonsMode) 1f else 0.9f
         seekHintTv.visibility = if (show && !osdButtonsMode) View.VISIBLE else View.GONE
         updateSeekWrapHighlight(show && !osdButtonsMode)
+        updateSkipCardPosition()
         handler.removeCallbacks(hideOsdRunnable)
         if (show) {
             seekWrap.post { updateProgressAndStats() }
             if (osdButtonsMode) {
                 topOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 bottomOverlay.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-                val targetBtn = focusTarget ?: btnPlayPause
-                focusControl(targetBtn)
+                val targetBtn = focusTarget?.takeIf { it.visibility == View.VISIBLE } ?: btnPlayPause
+                if (skipOverlayCard.visibility == View.VISIBLE && !hasAnyOverlayBlockingSkip()) {
+                    focusControl(skipCancelBtn)
+                } else {
+                    focusControl(targetBtn)
+                }
                 btnScroll.post {
                     val rect = android.graphics.Rect(0, 0, targetBtn.width, targetBtn.height)
                     buttonsRow.offsetDescendantRectToMyCoords(targetBtn, rect)
@@ -2426,15 +4289,23 @@ class PlayerActivity : Activity() {
                 // Prevent Android from auto-focusing closeTopBtn when OSD transitions GONE -> VISIBLE
                 topOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 bottomOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                currentFocus?.clearFocus()
+                if (skipOverlayCard.visibility == View.VISIBLE && !hasAnyOverlayBlockingSkip()) {
+                    focusControl(skipCancelBtn)
+                } else {
+                    currentFocus?.clearFocus()
+                }
             }
-            if (player?.playWhenReady != false) {
+            if (player?.playWhenReady != false && chaptersDrawerOverlay.visibility != View.VISIBLE) {
                 handler.postDelayed(hideOsdRunnable, 6500L)
             }
         } else {
             topOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             bottomOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-            currentFocus?.clearFocus()
+            if (skipOverlayCard.visibility == View.VISIBLE && !hasAnyOverlayBlockingSkip()) {
+                focusControl(skipCancelBtn)
+            } else {
+                currentFocus?.clearFocus()
+            }
         }
     }
 
@@ -2443,10 +4314,13 @@ class PlayerActivity : Activity() {
     private fun seekBy(deltaMs: Long, label: String) {
         val exo = player ?: return
         if (!exo.isCurrentMediaItemSeekable) return
+        val prevPos = exo.currentPosition.coerceAtLeast(0L)
         val maxDur = exo.duration.coerceAtLeast(0L)
-        val target = if (maxDur > 0L) (exo.currentPosition + deltaMs).coerceIn(0L, maxDur) else (exo.currentPosition + deltaMs).coerceAtLeast(0L)
+        val target = if (maxDur > 0L) (prevPos + deltaMs).coerceIn(0L, maxDur) else (prevPos + deltaMs).coerceAtLeast(0L)
+        onUserSeek(prevPos, target, explicitBackward = deltaMs < 0L)
         exo.seekTo(target)
         pulse(label)
+        updateChapterUi(target, maxDur)
         updateProgressAndStats()
     }
 
@@ -2470,12 +4344,24 @@ class PlayerActivity : Activity() {
                         val idx = list.indexOf(currentFocus)
                         val fwd = keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
                         val next = if (idx < 0) 0 else if (fwd) (idx + 1).coerceAtMost(list.lastIndex) else (idx - 1).coerceAtLeast(0)
-                        list[next].requestFocus()
+                        focusControl(list[next])
                     }
                 }
                 return true
             }
-            return super.dispatchKeyEvent(event)
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                if (isDown) {
+                    val list = FocusTrapDialog.collectFocusables(errorCard)
+                    val cur = currentFocus
+                    if (cur != null && list.contains(cur)) {
+                        cur.performClick()
+                    } else {
+                        list.firstOrNull()?.let { focusControl(it) }
+                    }
+                }
+                return true
+            }
+            return true
         }
 
         // 1.5) Focus-trapped inline WebOS Subtitle Settings Panel (2D row/col D-pad navigation)
@@ -2540,10 +4426,152 @@ class PlayerActivity : Activity() {
             return true
         }
 
-        // 2) Focus-trapped channel/episode drawer (AGENTS.md: trap ALL arrow keys including DPAD_RIGHT)
+        // 1.6) Focus-trapped Translucent Series Intro Editor (2D proportional D-pad + accelerating hold-repeat on ±)
+        if (::introEditorOverlay.isInitialized && introEditorOverlay.visibility == View.VISIBLE) {
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                if (isDown) closeIntroEditor(restoreOsd = true)
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || keyCode == KeyEvent.KEYCODE_SPACE) {
+                if (isDown && event.repeatCount == 0) {
+                    val exo = player
+                    if (exo != null) {
+                        exo.playWhenReady = !exo.playWhenReady
+                        updateIntroNavPlayPauseLabel(exo.playWhenReady)
+                    }
+                }
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+            ) {
+                if (isDown && introEditorRows.isNotEmpty()) {
+                    stopIntroHoldRepeat()
+                    val cur = currentFocus
+                    var curRow = -1
+                    var curCol = -1
+                    for (r in introEditorRows.indices) {
+                        val c = introEditorRows[r].indexOf(cur)
+                        if (c >= 0) {
+                            curRow = r
+                            curCol = c
+                            break
+                        }
+                    }
+                    if (curRow < 0) {
+                        focusControl(introEditorRows[0].firstOrNull())
+                    } else {
+                        val rowNow = introEditorRows[curRow]
+                        when (keyCode) {
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                val nextRowIdx = (curRow - 1).coerceAtLeast(0)
+                                val targetRow = introEditorRows[nextRowIdx]
+                                val mappedCol = if (rowNow.size <= 1 || targetRow.size <= 1) 0
+                                else ((curCol * (targetRow.size - 1) + (rowNow.size - 1) / 2) / (rowNow.size - 1)).coerceIn(0, targetRow.lastIndex)
+                                focusControl(targetRow[mappedCol])
+                            }
+                            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                val nextRowIdx = (curRow + 1).coerceAtMost(introEditorRows.lastIndex)
+                                val targetRow = introEditorRows[nextRowIdx]
+                                val mappedCol = if (rowNow.size <= 1 || targetRow.size <= 1) 0
+                                else ((curCol * (targetRow.size - 1) + (rowNow.size - 1) / 2) / (rowNow.size - 1)).coerceIn(0, targetRow.lastIndex)
+                                focusControl(targetRow[mappedCol])
+                            }
+                            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                val nextCol = (curCol - 1).coerceAtLeast(0)
+                                val target = rowNow[nextCol]
+                                focusControl(target)
+                                if (curRow == 0) switchIntroEditorTab(previewTab = nextCol == 1)
+                            }
+                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                val nextCol = (curCol + 1).coerceAtMost(rowNow.lastIndex)
+                                val target = rowNow[nextCol]
+                                focusControl(target)
+                                if (curRow == 0) switchIntroEditorTab(previewTab = nextCol == 1)
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                val cur = currentFocus
+                val holdHandler = cur?.let { introHoldStepHandlers[it] }
+                if (holdHandler != null) {
+                    if (isDown) {
+                        if (event.repeatCount == 0) startIntroHoldRepeat(cur, holdHandler)
+                    } else if (isUp) {
+                        stopIntroHoldRepeat()
+                    }
+                    return true
+                }
+                if (isDown) {
+                    if (cur != null && introEditorRows.any { it.contains(cur) }) {
+                        if (event.repeatCount == 0 || introNavSeekButtons.contains(cur)) {
+                            cur.performClick()
+                        }
+                    } else {
+                        focusControl(introEditorRows.firstOrNull()?.firstOrNull())
+                    }
+                }
+                return true
+            }
+            return true
+        }
+
+        // 1.75) Focus-trapped MKV Chapters Drawer (strict non-escaping D-pad + ±5 page jump)
+        if (chaptersDrawerOverlay.visibility == View.VISIBLE) {
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                if (isDown) closeChaptersDrawer(keepOsd = true)
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP ||
+                keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
+            ) {
+                if (isDown) {
+                    val list = FocusTrapDialog.collectFocusables(chaptersDrawerList)
+                    if (list.isNotEmpty()) {
+                        val idx = list.indexOf(currentFocus)
+                        val delta = when (keyCode) {
+                            KeyEvent.KEYCODE_DPAD_UP -> -1
+                            KeyEvent.KEYCODE_DPAD_DOWN -> 1
+                            KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> -5
+                            else -> 5
+                        }
+                        val next = if (idx < 0) 0 else (idx + delta).coerceIn(0, list.lastIndex)
+                        val target = list[next]
+                        focusControl(target)
+                        scrollChapterRowIntoView(target, center = false)
+                    }
+                }
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                if (isDown) {
+                    val list = FocusTrapDialog.collectFocusables(chaptersDrawerList)
+                    val cur = currentFocus
+                    if (cur != null && list.contains(cur)) {
+                        cur.performClick()
+                    } else {
+                        list.firstOrNull()?.let { focusControl(it) }
+                    }
+                }
+                return true
+            }
+            return true
+        }
+
+        // 2) Focus-trapped channel/episode drawer (AGENTS.md: trap ALL keys & restore OSD focus on close)
         if (drawerOverlay.visibility == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                if (isDown) drawerOverlay.visibility = View.GONE
+                if (isDown) {
+                    drawerOverlay.visibility = View.GONE
+                    if (osdVisible) showOsd(buttonsMode = true)
+                }
                 return true
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
@@ -2556,24 +4584,70 @@ class PlayerActivity : Activity() {
                         val idx = list.indexOf(currentFocus)
                         val fwd = keyCode == KeyEvent.KEYCODE_DPAD_DOWN
                         val next = if (idx < 0) 0 else if (fwd) (idx + 1).coerceAtMost(list.lastIndex) else (idx - 1).coerceAtLeast(0)
-                        list[next].requestFocus()
+                        focusControl(list[next])
                     }
                 }
                 return true
             }
-            return super.dispatchKeyEvent(event)
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                if (isDown) {
+                    val list = FocusTrapDialog.collectFocusables(drawerList)
+                    val cur = currentFocus
+                    if (cur != null && list.contains(cur)) {
+                        cur.performClick()
+                    } else {
+                        list.firstOrNull()?.let { focusControl(it) }
+                    }
+                }
+                return true
+            }
+            return true
         }
 
-        // 2.5) Focus-trapped Info Panel (AGENTS.md: prevent background OSD interaction while info panel is open)
+        // 2.5) Focus-trapped Info Panel (UP/DOWN scrolls if content overflows; OK/BACK/INFO closes)
         if (infoPanel.visibility == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_INFO) {
                 if (isDown) infoPanel.visibility = View.GONE
                 return true
             }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
-                keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
-            ) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (isDown) {
+                    val delta = if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) dp(72) else -dp(72)
+                    infoScroll.smoothScrollBy(0, delta)
+                }
                 return true
+            }
+            return true
+        }
+
+        // 2.75) Focus-trapped Smart Skip / Next Episode Card (single "Cancel" button; BACK cancels card, never exits player)
+        if (skipOverlayCard.visibility == View.VISIBLE) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_BACK,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    if (isDown) cancelActiveSkipOffer()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (isDown) focusControl(skipCancelBtn)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    if (isDown) togglePause()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    if (isDown && player?.playWhenReady == false) togglePause()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    if (isDown && player?.playWhenReady == true) togglePause()
+                    return true
+                }
             }
         }
 
@@ -2744,20 +4818,21 @@ class PlayerActivity : Activity() {
             }
         }
 
-        // 5) OSD visible — Buttons Mode (12-button navigation bar)
+        // 5) OSD visible — Buttons Mode (WebOS navigation bar; skips hidden buttons like btnChapters)
+        val visibleButtons = playerButtons.filter { it.visibility == View.VISIBLE }
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (isDown && playerButtons.isNotEmpty()) {
-                    val idx = playerButtons.indexOf(currentFocus)
+                if (isDown && visibleButtons.isNotEmpty()) {
+                    val idx = visibleButtons.indexOf(currentFocus)
                     val fwd = keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
                     val nextIdx = if (idx < 0) {
-                        playerButtons.indexOf(btnPlayPause).coerceAtLeast(0)
+                        visibleButtons.indexOf(btnPlayPause).coerceAtLeast(0)
                     } else if (fwd) {
-                        (idx + 1).coerceAtMost(playerButtons.lastIndex)
+                        (idx + 1).coerceAtMost(visibleButtons.lastIndex)
                     } else {
                         (idx - 1).coerceAtLeast(0)
                     }
-                    val target = playerButtons[nextIdx]
+                    val target = visibleButtons[nextIdx]
                     focusControl(target)
                     btnScroll.post {
                         val rect = android.graphics.Rect(0, 0, target.width, target.height)
@@ -2799,7 +4874,7 @@ class PlayerActivity : Activity() {
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                 val cur = currentFocus
-                if (cur == null || !playerButtons.contains(cur)) {
+                if (cur == null || !visibleButtons.contains(cur)) {
                     if (isDown) {
                         togglePause()
                         focusControl(btnPlayPause)
@@ -2818,9 +4893,32 @@ class PlayerActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (player != null) {
+            handler.removeCallbacks(tickerRunnable)
+            handler.post(tickerRunnable)
+        }
+    }
+
     override fun onPause() {
+        stopIntroHoldRepeat()
         saveProgress(force = true)
         super.onPause()
+    }
+
+    override fun onStop() {
+        handler.removeCallbacks(tickerRunnable)
+        handler.removeCallbacks(skipTickRunnable)
+        handler.removeCallbacks(hideOsdRunnable)
+        if (!isChangingConfigurations) {
+            player?.let { p ->
+                if (p.isPlaying) {
+                    p.pause()
+                }
+            }
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -2828,19 +4926,33 @@ class PlayerActivity : Activity() {
         saveProgress(force = true)
         releasePlayer()
         scope.cancel()
-        if (isTorrent && torrentHash.isNotEmpty() && !keepTorrentAlive) {
-            Thread { CoreBridge.callSync("torrent.remove", JSONObject().put("infoHash", torrentHash)) }.start()
+        if (isTorrent && !keepTorrentAlive) {
+            if (torrentHash.isNotEmpty()) {
+                Thread { CoreBridge.callSync("torrent.remove", JSONObject().put("infoHash", torrentHash)) }.start()
+            }
+            SeedpipeService.stop(this)
         }
         super.onDestroy()
     }
 
     private fun releasePlayer() {
+        handler.removeCallbacks(tickerRunnable)
+        if (::customSubtitleView.isInitialized) customSubtitleView.setCues(emptyList())
         playerView.player = null
         player?.release()
         player = null
     }
 
     private fun dp(v: Int): Int = FocusTrapDialog.dp(this, v)
+
+    private fun formatSpeedUnit(bytesPerSec: Long): String {
+        val bps = bytesPerSec.coerceAtLeast(0L)
+        return if (bps >= 1024L * 1024L) {
+            String.format(Locale.US, "%.1f %s", bps / (1024.0 * 1024.0), getString(R.string.player_info_mb))
+        } else {
+            String.format(Locale.US, "%.0f %s", bps / 1024.0, getString(R.string.player_info_kb))
+        }
+    }
 
     private fun formatMs(ms: Long): String {
         val totalSec = (ms / 1000L).coerceAtLeast(0L)
@@ -2863,6 +4975,7 @@ class PlayerActivity : Activity() {
         const val EXTRA_QUEUE_INDEX = "queue_index"
         const val EXTRA_SOURCE_NAME = "source_name"
         const val EXTRA_KEEP_TORRENT = "keep_torrent"
+        const val EXTRA_NO_HISTORY = "no_history"
         private const val EXTRA_LAUNCH_ID = "launch_id"
 
         private data class PendingLaunch(
@@ -2891,6 +5004,7 @@ class PlayerActivity : Activity() {
             queueIndex: Int = 0,
             sourceName: String = "",
             keepTorrent: Boolean = false,
+            noHistory: Boolean = false,
         ) {
             // Keep large JSON payloads in-process to guarantee we NEVER hit Android Binder's 1 MB TransactionTooLargeException.
             if (pendingLaunches.size > 4) pendingLaunches.clear()
@@ -2905,6 +5019,7 @@ class PlayerActivity : Activity() {
                 putExtra(EXTRA_QUEUE_INDEX, queueIndex)
                 putExtra(EXTRA_SOURCE_NAME, sourceName)
                 putExtra(EXTRA_KEEP_TORRENT, keepTorrent)
+                putExtra(EXTRA_NO_HISTORY, noHistory)
             }
             ctx.startActivity(intent)
         }

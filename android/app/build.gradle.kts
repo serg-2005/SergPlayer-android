@@ -29,8 +29,8 @@ android {
         applicationId = "com.sergplayer.android"
         minSdk = 21
         targetSdk = 35
-        versionCode = 10000
-        versionName = "1.0.0"
+        versionCode = 10100
+        versionName = "1.1.0"
         multiDexEnabled = true
     }
 
@@ -83,6 +83,15 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.systemProperty("runLiveTests", System.getProperty("runLiveTests") ?: "false")
+            it.testLogging {
+                showStandardStreams = true
+            }
+        }
+    }
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -116,4 +125,8 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:1.8.0")
     implementation("androidx.media3:media3-ui:1.8.0")
     implementation("io.github.anilbeesetti:nextlib-media3ext:1.8.0-0.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

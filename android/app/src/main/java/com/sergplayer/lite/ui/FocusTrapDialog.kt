@@ -293,7 +293,7 @@ object FocusTrapDialog {
         row.addView(neg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         body.addView(row)
         dialog.show()
-        pos.requestFocus()
+        focusView(pos)
         return dialog
     }
 
@@ -351,7 +351,7 @@ object FocusTrapDialog {
         row.addView(cancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         body.addView(row)
         dialog.show()
-        edit.requestFocus()
+        focusView(edit)
         return dialog
     }
 
@@ -359,7 +359,7 @@ object FocusTrapDialog {
         val (dialog, _, body) = buildShell(activity, title, widthDp)
         val initial = builder(dialog, body)
         dialog.show()
-        (initial ?: collectFocusables(body).firstOrNull())?.requestFocus()
+        focusView(initial ?: collectFocusables(body).firstOrNull())
         return dialog
     }
 
@@ -406,7 +406,7 @@ object FocusTrapDialog {
             topMargin = dp(activity, 12)
         })
         dialog.show()
-        close.requestFocus()
+        focusView(close)
         return LiveListHandle(dialog, activity, summary, itemsBox)
     }
 
@@ -426,7 +426,7 @@ object FocusTrapDialog {
         body.addView(tv)
         body.addView(ok)
         dialog.show()
-        ok.requestFocus()
+        focusView(ok)
         return dialog
     }
 }

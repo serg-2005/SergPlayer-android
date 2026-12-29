@@ -173,31 +173,43 @@ class MainActivity : Activity() {
         buildShell()
         loadAppSettings {
             applyThemeToShell()
-            if (handleDeepLinkIntent(intent)) {
-                if (isFreshStart) AppUpdater.checkOnStartup(this, scope)
-                return@loadAppSettings
+            fun proceedAfterTerms() {
+                if (handleDeepLinkIntent(intent)) {
+                    if (isFreshStart) AppUpdater.checkOnStartup(this, scope)
+                    return
+                }
+                val lastCat = if (isFreshStart && UiScaleHelper.isOpenLastCatalogEnabled(this)) {
+                    UiScaleHelper.getLastCatalog(this)
+                } else {
+                    null
+                }
+                if (lastCat != null) {
+                    navigate(restoredScreen, restoredTab)
+                    openCatalogPage(
+                        url = lastCat.url,
+                        titleFallback = lastCat.title,
+                        sourceType = lastCat.sourceType,
+                        isRoot = lastCat.isRoot,
+                        forceListView = lastCat.forceList,
+                        pushHistory = false,
+                        categoryLabel = lastCat.categoryLabel,
+                    )
+                } else {
+                    navigate(restoredScreen, restoredTab)
+                }
+                if (isFreshStart) {
+                    AppUpdater.checkOnStartup(this, scope)
+                }
             }
-            val lastCat = if (isFreshStart && UiScaleHelper.isOpenLastCatalogEnabled(this)) {
-                UiScaleHelper.getLastCatalog(this)
-            } else {
-                null
-            }
-            if (lastCat != null) {
-                navigate(restoredScreen, restoredTab)
-                openCatalogPage(
-                    url = lastCat.url,
-                    titleFallback = lastCat.title,
-                    sourceType = lastCat.sourceType,
-                    isRoot = lastCat.isRoot,
-                    forceListView = lastCat.forceList,
-                    pushHistory = false,
-                    categoryLabel = lastCat.categoryLabel,
+
+            if (!TermsGateDialog.isAccepted(this)) {
+                TermsGateDialog.show(
+                    activity = this,
+                    onAccept = { proceedAfterTerms() },
+                    onExit = { finishAffinity() },
                 )
             } else {
-                navigate(restoredScreen, restoredTab)
-            }
-            if (isFreshStart) {
-                AppUpdater.checkOnStartup(this, scope)
+                proceedAfterTerms()
             }
         }
     }
@@ -205,7 +217,27 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!TermsGateDialog.isAccepted(this)) return
         handleDeepLinkIntent(intent)
+    }
+
+    private fun isAllowedDeepLinkCardUrl(rawUrl: String): Boolean {
+        val lc = rawUrl.trim().lowercase(Locale.US)
+        if (lc.isEmpty()) return false
+        val allowedPrefixes = listOf(
+            "novinki://",
+            "rutor://",
+            "torrentkino://",
+            "filmix://",
+            "nnm://",
+            "nnmclub://",
+            "liftw://",
+            "seasonvar://",
+            "megapeer://",
+            "freetv://",
+            "balancers://",
+        )
+        return allowedPrefixes.any { lc.startsWith(it) }
     }
 
     private fun handleDeepLinkIntent(inIntent: Intent?): Boolean {
@@ -214,7 +246,7 @@ class MainActivity : Activity() {
         when (uri.host?.lowercase(Locale.US)) {
             "card" -> {
                 val cardUrl = uri.getQueryParameter("url").orEmpty().trim()
-                if (cardUrl.isEmpty()) return false
+                if (!isAllowedDeepLinkCardUrl(cardUrl)) return false
                 val title = uri.getQueryParameter("title").orEmpty().trim()
                 val poster = uri.getQueryParameter("poster").orEmpty().trim()
                 val desc = uri.getQueryParameter("desc").orEmpty().trim()
@@ -270,7 +302,11 @@ class MainActivity : Activity() {
 
     private fun persistLastCatalogState() {
         val entry = currentPageEntry
-        if (entry != null && !entry.url.startsWith("local://", ignoreCase = true) && !entry.url.startsWith("search://", ignoreCase = true)) {
+        if (entry != null &&
+            !entry.url.startsWith("local://", ignoreCase = true) &&
+            !entry.url.startsWith("search://", ignoreCase = true) &&
+            !entry.url.startsWith("torrent://", ignoreCase = true)
+        ) {
             UiScaleHelper.saveLastCatalog(
                 this,
                 UiScaleHelper.LastCatalog(
@@ -588,9 +624,10 @@ class MainActivity : Activity() {
         statusTv.setTextColor(if (online) t.ok else t.danger)
 
         val now = Date()
-        val tz = if (timezoneOffset == 0) TimeZone.getDefault() else TimeZone.getTimeZone(String.format(Locale.US, "GMT%+03d:00", timezoneOffset))
-        val dFmt = SimpleDateFormat("EEE, d MMM", Locale.getDefault()).apply { timeZone = tz }
-        val tFmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply { timeZone = tz }
+        val tz = UiScaleHelper.resolveTimeZone(this, timezoneOffset)
+        val loc = LanguageManager.activeLocale(this)
+        val dFmt = SimpleDateFormat("EEE, d MMM", loc).apply { timeZone = tz }
+        val tFmt = SimpleDateFormat("HH:mm", loc).apply { timeZone = tz }
         dateTv.text = dFmt.format(now)
         clockTv.text = tFmt.format(now)
     }
@@ -711,6 +748,8 @@ class MainActivity : Activity() {
                 onTabChanged = { newTab -> currentSettingsTab = newTab },
                 onRegisterBackHandler = { h -> settingsBackHandler = h },
                 onUiScaleChanged = { recreate() },
+                onLanguageChanged = { recreate() },
+                onPickLocalFile = { cb -> launchParserFilePicker(cb) },
                 onSettingsChanged = { loadAppSettings() },
             )
             else -> HomeShowcaseView.build(this, scope, appSettings, makeHomeCallbacks())
@@ -720,10 +759,22 @@ class MainActivity : Activity() {
 
     // ─── Portal / Catalog Screen ────────────────────────────────────────────
 
+    private fun hasActiveTorrentInUi(): Boolean =
+        !currentPageEntry?.activeTorrentHash.isNullOrEmpty() ||
+            pageBackStack.any { it.activeTorrentHash.isNotEmpty() } ||
+            pendingExternalHash.isNotEmpty()
+
+    private fun stopSeedpipeIfIdle() {
+        if (!hasActiveTorrentInUi()) {
+            SeedpipeService.stop(this)
+        }
+    }
+
     private fun releaseTorrentIfAny(hash: String?) {
         if (!hash.isNullOrEmpty()) {
             scope.launch { CoreBridge.call("torrent.remove", JSONObject().put("infoHash", hash)) }
         }
+        stopSeedpipeIfIdle()
     }
 
     private suspend fun refreshWatchProgress(): Map<String, Float> {
@@ -1129,6 +1180,9 @@ class MainActivity : Activity() {
                         openerView = "list",
                         categoryLabel = getString(R.string.home_row_humor),
                     )
+                },
+                onPlayTrailers = { trailers, meta ->
+                    playTrailersInPlayer(trailers, meta)
                 },
             ),
         )
@@ -1574,6 +1628,10 @@ class MainActivity : Activity() {
                         if (navGeneration != gen || currentScreen != "search" || runId != searchRunSeq) return@launch
                         if (arr != null) {
                             accumulated.addAll(UiMediaItem.listFromJson(arr))
+                        }
+                        if (accumulated.isNotEmpty()) {
+                            portalController = PortalScreen.ExternalController()
+                            renderSearchResults(q, accumulated.toList(), portalController)
                         }
                     } else {
                         val total = searchers.length()
@@ -2105,6 +2163,9 @@ class MainActivity : Activity() {
                     poster = cardMeta?.logo?.ifBlank { cur.poster } ?: item.logo,
                     kpId = cardMeta?.kpId.orEmpty(),
                     kind = cur.snapshotCard?.query?.optString("kind").orEmpty(),
+                    imdbId = cardMeta?.imdbId?.ifBlank { cur.snapshotCard?.query?.optString("imdbId", "").orEmpty() }.orEmpty(),
+                    origTitle = cardMeta?.origTitle?.ifBlank { cur.snapshotCard?.query?.optString("origTitle", "").orEmpty() }.orEmpty(),
+                    year = cardMeta?.year?.ifBlank { cur.snapshotCard?.query?.optString("year", "").orEmpty() }.orEmpty(),
                 )
             } else if (item.url.startsWith("novinki://item/", ignoreCase = true)) {
                 UiCardOrigin(
@@ -2114,6 +2175,9 @@ class MainActivity : Activity() {
                     poster = item.logo,
                     kpId = item.kpId,
                     kind = item.raw.optString("kind", ""),
+                    imdbId = item.imdbId,
+                    origTitle = item.origTitle,
+                    year = item.year,
                 )
             } else {
                 cur?.cardOrigin
@@ -2174,9 +2238,7 @@ class MainActivity : Activity() {
                 tsSibs.forEachIndexed { idx, s ->
                     val sRewritten = s.url.replace(Regex("""TORRSERVE_IP(?::\d+)?""", RegexOption.IGNORE_CASE), hostWithPort)
                     val sRaw = compactItemRawForQueue(s.raw).apply {
-                        if (!origin?.cardUrl.isNullOrEmpty()) put("cardUrl", origin!!.cardUrl)
-                        if (!origin?.cardId.isNullOrEmpty()) put("cardId", origin!!.cardId)
-                        if (!origin?.seriesTitle.isNullOrEmpty()) put("seriesTitle", origin!!.seriesTitle)
+                        applyCardOriginToRaw(this, origin)
                         put("torrentUrl", parsedTor.link)
                         currentPageEntry?.url?.takeIf { !it.startsWith("local://") && !it.startsWith("torrent://") }?.let { put("pageUrl", it) }
                     }
@@ -2211,9 +2273,7 @@ class MainActivity : Activity() {
         val curPageUrl = currentPageEntry?.url?.takeIf { !it.startsWith("local://") && !it.startsWith("torrent://") }.orEmpty()
         window.forEach { s ->
             val rawCopy = compactItemRawForQueue(s.raw).apply {
-                if (!origin?.cardUrl.isNullOrEmpty()) put("cardUrl", origin!!.cardUrl)
-                if (!origin?.cardId.isNullOrEmpty()) put("cardId", origin!!.cardId)
-                if (!origin?.seriesTitle.isNullOrEmpty()) put("seriesTitle", origin!!.seriesTitle)
+                applyCardOriginToRaw(this, origin)
                 if (curPageUrl.isNotEmpty()) put("pageUrl", curPageUrl)
                 if (s.logo.isEmpty() && !origin?.poster.isNullOrEmpty()) put("logo", origin!!.poster)
             }
@@ -2231,9 +2291,7 @@ class MainActivity : Activity() {
         val keepTor = currentPageEntry?.activeTorrentHash?.isNotEmpty() == true
         val activeHash = currentPageEntry?.activeTorrentHash.orEmpty()
         val enrichedItem = UiMediaItem.fromJson(JSONObject(item.raw.toString()).apply {
-            if (!origin?.cardUrl.isNullOrEmpty()) put("cardUrl", origin!!.cardUrl)
-            if (!origin?.cardId.isNullOrEmpty()) put("cardId", origin!!.cardId)
-            if (!origin?.seriesTitle.isNullOrEmpty()) put("seriesTitle", origin!!.seriesTitle)
+            applyCardOriginToRaw(this, origin)
             if (curPageUrl.isNotEmpty()) put("pageUrl", curPageUrl)
         })
         launchStreamWithHistory(enrichedItem, u, activeHash, queueArr.toString(), qIdx, keepTorrent = keepTor, origin = origin)
@@ -2410,10 +2468,10 @@ class MainActivity : Activity() {
                         peersTv.text = getString(R.string.player_torrent_peers, peers, seeds)
                     }
                     if (spdBps > 0L) {
-                        val spdStr = if (spdBps >= 1024 * 1024) {
+                        val spdStr = if (spdBps >= 1024L * 1024L) {
                             String.format(Locale.US, "%.1f %s", spdBps / (1024.0 * 1024.0), mbUnit)
                         } else {
-                            String.format(Locale.US, "%.0f KB", spdBps / 1024.0)
+                            String.format(Locale.US, "%.0f %s", spdBps / 1024.0, getString(R.string.player_info_kb))
                         }
                         detailTv.text = getString(R.string.player_torrent_speed, spdStr)
                         detailTv.visibility = View.VISIBLE
@@ -2446,24 +2504,33 @@ class MainActivity : Activity() {
         SeedpipeService.start(this)
         val displayTitle = origin?.seriesTitle?.ifBlank { item.cleanTitle } ?: item.cleanTitle
         var cancelled = false
+        var addedInfoHash = ""
         val prepDlg = showTorrentBufferingDialog(displayTitle) {
             cancelled = true
             navGeneration++
+            stopSeedpipeIfIdle()
         }
         scope.launch {
+            suspend fun cleanupFailedTorrent() {
+                if (addedInfoHash.isNotEmpty()) {
+                    val h = addedInfoHash
+                    addedInfoHash = ""
+                    CoreBridge.call("torrent.remove", JSONObject().put("infoHash", h))
+                }
+                stopSeedpipeIfIdle()
+            }
             try {
                 val resp = CoreBridge.call("torrent.add", JSONObject().put("url", parsed.link))
+                if (resp.optBoolean("ok")) {
+                    addedInfoHash = CoreBridge.optDataObject(resp).optString("infoHash", "")
+                }
                 if (cancelled || navGeneration != gen) {
-                    if (resp.optBoolean("ok")) {
-                        val staleHash = CoreBridge.optDataObject(resp).optString("infoHash", "")
-                        if (staleHash.isNotEmpty()) {
-                            CoreBridge.call("torrent.remove", JSONObject().put("infoHash", staleHash))
-                        }
-                    }
+                    cleanupFailedTorrent()
                     closeTorrentBufferingProgrammatically(prepDlg)
                     return@launch
                 }
                 if (!resp.optBoolean("ok")) {
+                    cleanupFailedTorrent()
                     closeTorrentBufferingProgrammatically(prepDlg)
                     FocusTrapDialog.showMessage(this@MainActivity, getString(R.string.common_error), resp.optString("error"))
                     return@launch
@@ -2480,6 +2547,7 @@ class MainActivity : Activity() {
                     else if (f.optBoolean("isSubtitle", false)) subFiles.add(f)
                 }
                 if (videoFiles.isEmpty()) {
+                    cleanupFailedTorrent()
                     closeTorrentBufferingProgrammatically(prepDlg)
                     FocusTrapDialog.showMessage(this@MainActivity, getString(R.string.common_error), getString(R.string.player_no_video_files))
                     return@launch
@@ -2497,9 +2565,7 @@ class MainActivity : Activity() {
                         put("kind", "movie")
                         put("torrentUrl", parsed.link)
                         if (parentPageUrl.isNotEmpty()) put("pageUrl", parentPageUrl)
-                        if (!origin?.cardUrl.isNullOrEmpty()) put("cardUrl", origin!!.cardUrl)
-                        if (!origin?.cardId.isNullOrEmpty()) put("cardId", origin!!.cardId)
-                        if (!origin?.seriesTitle.isNullOrEmpty()) put("seriesTitle", origin!!.seriesTitle)
+                        applyCardOriginToRaw(this, origin)
                         put("subtitles", JSONArray(subsJson))
                     }
                     qArr.put(
@@ -2536,9 +2602,7 @@ class MainActivity : Activity() {
                         put("torrentUrl", parsed.link)
                         if (parentPageUrl.isNotEmpty()) put("pageUrl", parentPageUrl)
                         put("subtitles", JSONArray(subsJson))
-                        if (!origin?.cardUrl.isNullOrEmpty()) put("cardUrl", origin!!.cardUrl)
-                        if (!origin?.cardId.isNullOrEmpty()) put("cardId", origin!!.cardId)
-                        if (!origin?.seriesTitle.isNullOrEmpty()) put("seriesTitle", origin!!.seriesTitle)
+                        applyCardOriginToRaw(this, origin)
                     }
                     val playItem = UiMediaItem.fromJson(fRaw)
                     launchStreamWithHistory(playItem, f.optString("streamUrl"), ih, qArr.toString(), idx, keepTorrent = false, origin = origin, prepDialog = prepDlg)
@@ -2561,9 +2625,7 @@ class MainActivity : Activity() {
                             put("torrentUrl", parsed.link)
                             if (parentPageUrl.isNotEmpty()) put("pageUrl", parentPageUrl)
                             put("subtitles", JSONArray(subsJson))
-                            if (!origin?.cardUrl.isNullOrEmpty()) put("cardUrl", origin!!.cardUrl)
-                            if (!origin?.cardId.isNullOrEmpty()) put("cardId", origin!!.cardId)
-                            if (!origin?.seriesTitle.isNullOrEmpty()) put("seriesTitle", origin!!.seriesTitle)
+                            applyCardOriginToRaw(this, origin)
                         }
                         UiMediaItem.fromJson(rawEp)
                     }
@@ -2586,15 +2648,73 @@ class MainActivity : Activity() {
                         snapshotItems = epItems,
                     )
                     refreshWatchProgress()
-                    if (navGeneration != gen) return@launch
+                    if (navGeneration != gen) {
+                        cleanupFailedTorrent()
+                        return@launch
+                    }
+                    addedInfoHash = "" // ownership transferred to currentPageEntry
                     renderPortal(listTitle, "torrent://files/$ih", "torrent", epItems, null, forceList = true, desc = listDesc, poster = listPoster)
                 }
             } catch (e: Throwable) {
+                cleanupFailedTorrent()
                 closeTorrentBufferingProgrammatically(prepDlg)
                 android.util.Log.e("MainActivity", "startTorrentPlayback failed", e)
                 FocusTrapDialog.showMessage(this@MainActivity, getString(R.string.common_error), e.message ?: e.javaClass.simpleName)
             }
         }
+    }
+
+    private fun applyCardOriginToRaw(target: JSONObject, origin: UiCardOrigin?) {
+        if (origin == null) return
+        if (origin.cardUrl.isNotEmpty()) target.put("cardUrl", origin.cardUrl)
+        if (origin.cardId.isNotEmpty()) target.put("cardId", origin.cardId)
+        if (origin.seriesTitle.isNotEmpty()) target.put("seriesTitle", origin.seriesTitle)
+        if (origin.imdbId.isNotEmpty() && target.optString("imdbId", "").isBlank()) target.put("imdbId", origin.imdbId)
+        if (origin.origTitle.isNotEmpty() && target.optString("origTitle", "").isBlank()) target.put("origTitle", origin.origTitle)
+        if (origin.year.isNotEmpty() && target.optString("year", "").isBlank()) target.put("year", origin.year)
+        if (origin.kind.isNotEmpty() && target.optString("catalogKind", "").isBlank()) target.put("catalogKind", origin.kind)
+    }
+
+    private fun playTrailersInPlayer(
+        trailers: List<com.sergplayer.lite.player.ResolvedTrailer>,
+        meta: UiMediaItem?,
+    ) {
+        val first = trailers.firstOrNull() ?: return
+        val qArr = JSONArray()
+        for (tr in trailers) {
+            val raw = JSONObject()
+                .put("id", "trailer:${tr.id}")
+                .put("name", tr.title)
+                .put("url", tr.streamUrl)
+                .put("kind", "movie")
+                .put("logo", tr.poster.ifBlank { meta?.logo.orEmpty() })
+                .put("noHistory", true)
+            qArr.put(
+                JSONObject()
+                    .put("name", tr.title)
+                    .put("url", tr.streamUrl)
+                    .put("kind", "movie")
+                    .put("logo", tr.poster.ifBlank { meta?.logo.orEmpty() })
+                    .put("sourceName", "Rutube")
+                    .put("itemJson", raw.toString()),
+            )
+        }
+        val firstRaw = qArr.optJSONObject(0)?.optString("itemJson").orEmpty().ifBlank { "{}" }
+        PlayerActivity.open(
+            ctx = this,
+            url = first.streamUrl,
+            title = first.title,
+            itemJson = firstRaw,
+            headersJson = "{}",
+            subsJson = "[]",
+            torrentHash = "",
+            startPosMs = 0L,
+            queueJson = qArr.toString(),
+            queueIndex = 0,
+            sourceName = "Rutube",
+            keepTorrent = false,
+            noHistory = true,
+        )
     }
 
     private fun launchStreamWithHistory(
@@ -2647,6 +2767,10 @@ class MainActivity : Activity() {
                     )
                 }
             } catch (e: Throwable) {
+                if (torrentHash.isNotEmpty() && !keepTorrent) {
+                    CoreBridge.call("torrent.remove", JSONObject().put("infoHash", torrentHash))
+                }
+                stopSeedpipeIfIdle()
                 closeTorrentBufferingProgrammatically(prepDialog)
                 android.util.Log.e("MainActivity", "launchStreamWithHistory failed", e)
                 FocusTrapDialog.showMessage(this@MainActivity, getString(R.string.common_error), e.message ?: e.javaClass.simpleName)
@@ -2655,7 +2779,7 @@ class MainActivity : Activity() {
     }
 
     private fun startVoiceSearch() {
-        val langTag = if (ThemeEngine.isRussian) "ru-RU" else "en-US"
+        val langTag = LanguageManager.activeBcp47Tag(this)
         // Prefer bound SpeechRecognizer service first: on Android TV, launching
         // ACTION_RECOGNIZE_SPEECH as an Activity opens the full Google Assistant overlay
         // (com.google.android.katniss) instead of returning text to the search field.
@@ -2802,7 +2926,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_RECORD_AUDIO && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startInlineSpeechRecognizer(if (ThemeEngine.isRussian) "ru-RU" else "en-US")
+            startInlineSpeechRecognizer(LanguageManager.activeBcp47Tag(this))
         }
     }
 
@@ -2897,6 +3021,7 @@ class MainActivity : Activity() {
             if (hash.isNotEmpty()) {
                 scope.launch { CoreBridge.call("torrent.remove", JSONObject().put("infoHash", hash)) }
             }
+            SeedpipeService.stop(this)
         }
     }
 

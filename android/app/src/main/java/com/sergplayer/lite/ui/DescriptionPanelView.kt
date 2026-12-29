@@ -578,11 +578,8 @@ class DescriptionPanelView(
             val arr = CoreBridge.optDataArray(CoreBridge.call("epg.nowNext", payload))
             if (activeKey != key || arr.length() == 0) return@launch
             val t = ThemeEngine.tokens
-            val fmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
-                if (timezoneOffsetHours != 0) {
-                    val sign = if (timezoneOffsetHours >= 0) "+" else "-"
-                    timeZone = TimeZone.getTimeZone("GMT$sign${kotlin.math.abs(timezoneOffsetHours)}")
-                }
+            val fmt = SimpleDateFormat("HH:mm", LanguageManager.activeLocale(context)).apply {
+                timeZone = UiScaleHelper.resolveTimeZone(context, timezoneOffsetHours)
             }
             epgBox.visibility = VISIBLE
             epgBox.background = ThemeEngine.panelDrawable(context)

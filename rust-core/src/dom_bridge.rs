@@ -606,13 +606,14 @@ pub const JS_WEB_POLYFILLS: &str = r#"
 
   global.fetch = function(url, opts) {
     var o = opts || {};
-    var resJson = __spNativeFetch(JSON.stringify({
+    var resJson = _polyNativeFetch(JSON.stringify({
       url: String(url),
       method: o.method ? String(o.method) : 'GET',
       headers: o.headers || {},
       body: o.body != null ? String(o.body) : null,
       timeoutMs: o.timeoutMs || 25000,
-      rawFetch: true
+      rawFetch: true,
+      callerMod: '__global__'
     }));
     var res = JSON.parse(resJson);
     if (!res.ok) return Promise.reject(new Error(res.error || 'Network error'));
@@ -645,10 +646,15 @@ pub const JS_WEB_POLYFILLS: &str = r#"
     return Promise.resolve(respObj);
   };
 
+  var _polyNativeFetch = global.__spNativeFetch;
+  var _polyKvGet = global.__spKvGet;
+  var _polyKvSet = global.__spKvSet;
+  var _polyKvDel = global.__spKvDel;
+
   global.localStorage = {
-    getItem: function(k) { return __spKvGet('ls', String(k)); },
-    setItem: function(k, v) { __spKvSet('ls', String(k), String(v)); },
-    removeItem: function(k) { __spKvDel('ls', String(k)); }
+    getItem: function(k) { return _polyKvGet('ls', String(k)); },
+    setItem: function(k, v) { _polyKvSet('ls', String(k), String(v)); },
+    removeItem: function(k) { _polyKvDel('ls', String(k)); }
   };
 
   if (!global.console) global.console = {};

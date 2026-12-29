@@ -505,6 +505,9 @@ data class UiCardOrigin(
     val poster: String,
     val kpId: String,
     val kind: String,
+    val imdbId: String = "",
+    val origTitle: String = "",
+    val year: String = "",
 )
 
 private val BTIH_RE = Regex("""btih:([a-f0-9]{32,40})""", RegexOption.IGNORE_CASE)

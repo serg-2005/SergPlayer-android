@@ -10,6 +10,7 @@ import android.content.Intent
  */
 class TvChannelBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != "android.media.tv.action.INITIALIZE_PROGRAMS") return
         if (TvChannelManager.isSupported(context)) {
             TvChannelManager.syncInBackground(context)
         }

@@ -233,21 +233,116 @@ impl EdgeProxyManager {
         }
     }
 
+    pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    // CGNAT 100.64.0.0/10
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+                    // Reserved / benchmark 198.18.0.0/15, 0.0.0.0/8, 240.0.0.0/4
+                    || o[0] == 0
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || o[0] >= 240
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return Self::is_private_ip(std::net::IpAddr::V4(v4));
+                }
+                let segs = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    // Unique local fc00::/7
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    // Link-local fe80::/10
+                    || (segs[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+
     pub fn is_private_host(host: &str) -> bool {
-        let h = host.to_lowercase();
-        h.is_empty()
+        let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let h = trimmed.to_lowercase();
+        if h.is_empty()
             || h == "localhost"
+            || h.ends_with(".localhost")
             || h.ends_with(".local")
-            || h.starts_with("127.")
-            || h.starts_with("10.")
-            || h.starts_with("192.168.")
-            || is_172_private(&h)
-            || h == "::1"
+            || h.ends_with(".internal")
+            || h == "metadata.google.internal"
+        {
+            return true;
+        }
+        if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+            return Self::is_private_ip(ip);
+        }
+        // Catch numeric-only IPv4 shorthands (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+        if h.starts_with("0x") || h.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        false
+    }
+
+    pub fn is_loopback_or_metadata_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || o[0] == 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return Self::is_loopback_or_metadata_ip(std::net::IpAddr::V4(v4));
+                }
+                let segs = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (segs[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+
+    /// Checks static host rules AND DNS resolution to block SSRF to loopback, link-local
+    /// metadata (169.254.169.254), and RFC1918/ULA private ranges.
+    pub async fn is_private_url_or_dns(raw_url: &str) -> bool {
+        let Ok(parsed) = Url::parse(raw_url) else {
+            return true;
+        };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return true;
+        }
+        let Some(host) = parsed.host_str() else {
+            return true;
+        };
+        if Self::is_private_host(host) {
+            return true;
+        }
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
+            for addr in addrs {
+                if Self::is_private_ip(addr.ip()) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn is_candidate_url(&self, raw_url: &str, force: bool) -> bool {
         let cfg = self.get_config();
-        if !force && cfg.mode == "disabled" {
+        if cfg.mode == "disabled" {
             return false;
         }
         let Ok(parsed) = Url::parse(raw_url) else {
@@ -474,16 +569,6 @@ impl EdgeProxyManager {
     }
 }
 
-fn is_172_private(host: &str) -> bool {
-    if let Some(rest) = host.strip_prefix("172.")
-        && let Some(octet) = rest.split('.').next()
-        && let Ok(n) = octet.parse::<u8>()
-    {
-        return (16..=31).contains(&n);
-    }
-    false
-}
-
 pub fn hash_str(s: &str) -> usize {
     let mut h: i32 = 0;
     for b in s.bytes() {
@@ -534,5 +619,19 @@ mod tests {
             m.as_deref(),
             Some("https://raw.githubusercontent.com/serg-2005/sergPlayer/catalog-mirror/img/123.jpg")
         );
+    }
+
+    #[test]
+    fn ssrf_private_host_blocks_metadata_and_ipv6_mapped() {
+        assert!(EdgeProxyManager::is_private_host("169.254.169.254"));
+        assert!(EdgeProxyManager::is_private_host("0.0.0.0"));
+        assert!(EdgeProxyManager::is_private_host("100.64.0.1"));
+        assert!(EdgeProxyManager::is_private_host("[::ffff:127.0.0.1]"));
+        assert!(EdgeProxyManager::is_private_host("[::ffff:169.254.169.254]"));
+        assert!(EdgeProxyManager::is_private_host("[fc00::1]"));
+        assert!(EdgeProxyManager::is_private_host("[fe80::1]"));
+        assert!(EdgeProxyManager::is_private_host("2130706433"));
+        assert!(!EdgeProxyManager::is_private_host("rutor.info"));
+        assert!(!EdgeProxyManager::is_private_host("1.1.1.1"));
     }
 }

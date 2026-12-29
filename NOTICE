@@ -7,8 +7,10 @@ including Seedpipe (Apache License 2.0):
 ---
 
 seedpipe
-https://github.com/lieranderl/seedpipe
 Copyright 2026 The seedpipe authors
+
+This product includes Seedpipe (https://github.com/lieranderl/seedpipe),
+Copyright 2026 The seedpipe authors.
 
 Licensed under the Apache License, Version 2.0 (see android/app/src/main/assets/licenses/SEEDPIPE_LICENSE.txt).
 

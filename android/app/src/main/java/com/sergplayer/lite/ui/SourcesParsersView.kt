@@ -1522,7 +1522,7 @@ object SourcesParsersView {
                     }
                     type == "action" -> "▶"
                     type == "password" && cur.isNotEmpty() -> "••••••"
-                    type == "toggle" || type == "boolean" -> if (cur == "true") activity.getString(R.string.common_on) else activity.getString(R.string.common_off)
+                    type == "toggle" || type == "boolean" -> "● ${activity.getString(if (cur == "true") R.string.common_enabled else R.string.common_disabled)}"
                     else -> cur.ifBlank { "—" }
                 }
                 opts.add(FocusTrapDialog.Option(key, "$label:  $shown"))
