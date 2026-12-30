@@ -47,6 +47,14 @@ pub struct AppCore {
     pub is_low_ram: bool,
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl AppCore {
     pub fn init(data_dir: &str, cache_dir: &str, total_ram_mb: u64, is_low_ram: bool) -> Result<Arc<Self>, String> {
         // Keep Tokio worker count small on 1 GB RAM devices to save thread stack memory.
@@ -258,6 +266,7 @@ impl AppCore {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("user.parser.{}", now_unix()));
+                js_runtime::validate_user_parser_id(&id)?;
                 let name = str_field(&p, "name")
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
@@ -320,12 +329,22 @@ impl AppCore {
                 }
             }
             "parsers.installLocal" => {
+                use std::io::Read;
+                const MAX_LOCAL_PARSER_BYTES: u64 = 4 * 1024 * 1024;
                 let path = str_field(&p, "path").unwrap_or("").trim().to_string();
                 let file_name = str_field(&p, "fileName").unwrap_or("parser").trim().to_string();
                 if path.is_empty() {
                     return Err("Путь к файлу пустой".into());
                 }
-                let bytes = std::fs::read(&path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+                let file = std::fs::File::open(&path)
+                    .map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+                let mut bytes = Vec::new();
+                file.take(MAX_LOCAL_PARSER_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+                if bytes.len() as u64 > MAX_LOCAL_PARSER_BYTES {
+                    return Err("Файл парсера превышает лимит 4 МБ".into());
+                }
                 if file_name.to_lowercase().ends_with(".zip") || bytes.starts_with(b"PK") {
                     let rec = install_zip_parser(&self.db, &bytes)?;
                     self.js.invalidate();
@@ -358,9 +377,7 @@ impl AppCore {
             "parsers.setEnabled" => {
                 let id = str_field(&p, "id").unwrap_or("");
                 let en = p.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
-                let is_builtin = js_runtime::list_all_modules(&self.db)
-                    .iter()
-                    .any(|m| m.id == id && m.builtin);
+                let is_builtin = js_runtime::BUILTIN_MODULES.iter().any(|m| m.id == id);
                 if is_builtin {
                     self.db.set_builtin_module_enabled(id, en)?;
                 } else {
@@ -727,7 +744,8 @@ impl AppCore {
                 let mut total_ch = 0usize;
                 let mut total_pr = 0usize;
                 let mut cleared = false;
-                let tmp_path = self.cache_dir.join("epg_download.tmp");
+                let tmp_path = self.cache_dir.join(format!("epg_download_{}.tmp", now_millis()));
+                let _tmp_guard = TempFileGuard(tmp_path.clone());
                 for u in &urls {
                     if self
                         .rt
@@ -790,27 +808,27 @@ impl AppCore {
                     }));
                 }
 
-                let tmp_path = self.cache_dir.join("epg_download.tmp");
+                let tmp_path = self.cache_dir.join(format!("epg_download_{}.tmp", now_millis()));
+                let _tmp_guard = TempFileGuard(tmp_path.clone());
                 let mut added_ch = 0usize;
                 let mut added_pr = 0usize;
                 if stage <= 1 {
                     // Stage 1: fast primary feed (e.g. epg2.xml ~9 MB with icons + programmes)
                     // Download FIRST so a network failure never wipes existing cached EPG.
-                    if let Some(first) = urls.first() {
-                        if self
+                    if let Some(first) = urls.first()
+                        && self
                             .rt
                             .block_on(self.net.download_to_file(first, &tmp_path, 30_000, 40 * 1024 * 1024))
                             .is_ok()
-                        {
-                            if !is_fresh {
-                                let _ = self.db.clear_epg();
-                            }
-                            if let Ok((c, pr)) = epg::ingest_xmltv_file(&self.db, &tmp_path) {
-                                added_ch += c;
-                                added_pr += pr;
-                            }
-                            let _ = std::fs::remove_file(&tmp_path);
+                    {
+                        if !is_fresh {
+                            let _ = self.db.clear_epg();
                         }
+                        if let Ok((c, pr)) = epg::ingest_xmltv_file(&self.db, &tmp_path) {
+                            added_ch += c;
+                            added_pr += pr;
+                        }
+                        let _ = std::fs::remove_file(&tmp_path);
                     }
                     if added_ch > 0 || added_pr > 0 {
                         let _ = self.db.set_kv_setting("epg_loaded_at", &now.to_string());
@@ -936,7 +954,7 @@ impl AppCore {
 
             // ── Phone QR Upload Server ──────────────────────────────
             "phone.start" => {
-                let js_ref = self.js.clone();
+                let js_ref = Arc::clone(&self.js);
                 let cb = Arc::new(move || js_ref.invalidate());
                 let url = self.rt.block_on(self.phone.start(self.db.clone(), cb))?;
                 Ok(json!({ "url": url }))
@@ -1161,23 +1179,35 @@ impl AppCore {
 
     fn load_xtream_page(&self, origin: &str, username: &str, password: &str) -> Result<PageResult, String> {
         let base = origin.trim().trim_end_matches('/');
+        let parsed_base = url::Url::parse(base).map_err(|_| "Некорректный URL Xtream".to_string())?;
+        if !matches!(parsed_base.scheme(), "http" | "https") {
+            return Err("Неподдерживаемая схема URL Xtream".to_string());
+        }
+        let build_xtream_url = |action: &str| -> Result<String, String> {
+            let mut u = url::Url::parse(&format!("{base}/player_api.php"))
+                .map_err(|_| "Некорректный URL Xtream".to_string())?;
+            u.query_pairs_mut()
+                .append_pair("username", username)
+                .append_pair("password", password)
+                .append_pair("action", action);
+            Ok(u.to_string())
+        };
         let settings = self.db.get_settings();
-        let api = format!("{base}/player_api.php?username={username}&password={password}");
         let live_cats = self
             .rt
-            .block_on(self.net.fetch_text(&format!("{api}&action=get_live_categories"), HttpFetchOptions::default()))
+            .block_on(self.net.fetch_text(&build_xtream_url("get_live_categories")?, HttpFetchOptions::default()))
             .unwrap_or_else(|_| "[]".into());
         let live_streams = self
             .rt
-            .block_on(self.net.fetch_text(&format!("{api}&action=get_live_streams"), HttpFetchOptions::default()))?;
+            .block_on(self.net.fetch_text(&build_xtream_url("get_live_streams")?, HttpFetchOptions::default()))?;
         let (vod_cats, vod_streams) = if settings.include_vod {
             let vc = self
                 .rt
-                .block_on(self.net.fetch_text(&format!("{api}&action=get_vod_categories"), HttpFetchOptions::default()))
+                .block_on(self.net.fetch_text(&build_xtream_url("get_vod_categories")?, HttpFetchOptions::default()))
                 .ok();
             let vs = self
                 .rt
-                .block_on(self.net.fetch_text(&format!("{api}&action=get_vod_streams"), HttpFetchOptions::default()))
+                .block_on(self.net.fetch_text(&build_xtream_url("get_vod_streams")?, HttpFetchOptions::default()))
                 .ok();
             (vc, vs)
         } else {
@@ -1453,7 +1483,150 @@ fn extract_xtream_from_url(raw: &str) -> (String, String, String) {
     (raw.to_string(), String::new(), String::new())
 }
 
+/// Extracts numeric torrent ID from `rutor://torrent/<id>` or Rutor site URLs.
+fn extract_rutor_torrent_id(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("rutor://torrent/") {
+        let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    let lower = trimmed.to_lowercase();
+    if (lower.contains("rutor.") || lower.contains("6tor."))
+        && let Some(pos) = lower.find("/torrent/")
+    {
+        let rest = &trimmed[pos + 9..];
+        let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+// cancel-safe: stateless HTTP fetch followed by pure HTML parsing.
+async fn fetch_rutor_item_info_async(net: &NetClient, torrent_id: &str) -> Option<Value> {
+    let page_url = format!("https://rutor.info/torrent/{torrent_id}");
+    let opts = HttpFetchOptions {
+        timeout_ms: Some(12_000),
+        max_bytes: Some(2 * 1024 * 1024),
+        ..Default::default()
+    };
+    let html = net.fetch_text(&page_url, opts).await.ok()?;
+    parse_rutor_item_info_html(&html)
+}
+
+fn parse_rutor_item_info_html(html: &str) -> Option<Value> {
+    use scraper::{Html, Selector};
+    let doc = Html::parse_document(html);
+    let details_sel = Selector::parse("#details").ok()?;
+    let details = doc.select(&details_sel).next()?;
+    let img_sel = Selector::parse("img[src]").ok()?;
+    let mut poster: Option<String> = None;
+    for img in details.select(&img_sel) {
+        let Some(raw_src) = img.value().attr("src") else { continue };
+        let mut src = raw_src.trim().to_string();
+        if src.starts_with("//") {
+            src = format!("https:{src}");
+        }
+        if !src.starts_with("http://") && !src.starts_with("https://") {
+            continue;
+        }
+        let low = src.to_lowercase();
+        if low.contains("imdb.com")
+            || low.contains("rating.kinopoisk")
+            || low.contains("smiley")
+            || low.contains("/icon")
+            || low.contains("/s/")
+            || low.contains("counter")
+            || low.contains("liveinternet")
+            || low.contains("top.mail")
+            || low.contains("/banner")
+            || low.ends_with(".gif")
+            || low.contains(".gif?")
+        {
+            continue;
+        }
+        poster = Some(src);
+        break;
+    }
+
+    // Extract clean plain-text synopsis
+    let mut text = details.text().collect::<Vec<_>>().join(" ");
+    text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for marker in ["О фильме:", "О сериале:", "О мультфильме:", "Описание:", "Сюжет:", "О фильме"] {
+        if let Some(pos) = text.find(marker)
+            && pos < 4000
+        {
+            text = text[pos + marker.len()..].trim_start_matches([':', ' ']).to_string();
+            break;
+        }
+    }
+    if text.chars().count() > 1400 {
+        let cut: String = text.chars().take(1400).collect();
+        text = format!("{}...", cut.trim_end());
+    }
+
+    if poster.is_none() && text.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    if let Some(p) = poster {
+        map.insert("logo".into(), json!(p));
+    }
+    if !text.is_empty() {
+        map.insert("description".into(), json!(text));
+    }
+    Some(Value::Object(map))
+}
+
+/// Deduplicates identical large `descriptionHtml` payloads repeated across multi-file
+/// release items (e.g. Rutor series with 39 episodes each carrying a 20–34 KB HTML copy).
+/// Hoists the HTML once to `page.description` to cut JNI / SQLite / RAM usage by ~30x.
+fn compact_page_descriptions(page: &mut PageResult) {
+    if page.items.len() <= 1 {
+        return;
+    }
+    let Some(first_html) = page
+        .items
+        .iter()
+        .find_map(|it| it.description_html.as_deref().filter(|s| s.len() >= 256))
+        .map(|s| s.to_string())
+    else {
+        return;
+    };
+    let match_count = page
+        .items
+        .iter()
+        .filter(|it| it.description_html.as_deref() == Some(first_html.as_str()))
+        .count();
+    if match_count < 2 {
+        return;
+    }
+    let should_hoist = page
+        .description
+        .as_deref()
+        .map(|d| d.trim().len() < 40)
+        .unwrap_or(true);
+    if should_hoist {
+        page.description = Some(first_html.clone());
+    }
+    for it in &mut page.items {
+        if it.description_html.as_deref() == Some(first_html.as_str()) {
+            it.description_html = None;
+        }
+    }
+}
+
 #[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stdout,
+    reason = "unit and manual integration tests"
+)]
 mod tests {
     use super::*;
 
@@ -1975,140 +2148,5 @@ mod tests {
         let info = parse_rutor_item_info_html(html).expect("parsed");
         assert_eq!(info["logo"], "https://i129.fastpic.org/big/2026/1225/03/poster.jpg");
         assert!(info["description"].as_str().unwrap_or("").contains("Захватывающий"));
-    }
-}
-
-/// Extracts numeric torrent ID from `rutor://torrent/<id>` or Rutor site URLs.
-fn extract_rutor_torrent_id(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if let Some(rest) = trimmed.strip_prefix("rutor://torrent/") {
-        let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !id.is_empty() {
-            return Some(id);
-        }
-    }
-    let lower = trimmed.to_lowercase();
-    if (lower.contains("rutor.") || lower.contains("6tor."))
-        && let Some(pos) = lower.find("/torrent/")
-    {
-        let rest = &trimmed[pos + 9..];
-        let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !id.is_empty() {
-            return Some(id);
-        }
-    }
-    None
-}
-
-async fn fetch_rutor_item_info_async(net: &NetClient, torrent_id: &str) -> Option<Value> {
-    let page_url = format!("https://rutor.info/torrent/{torrent_id}");
-    let opts = HttpFetchOptions {
-        timeout_ms: Some(12_000),
-        max_bytes: Some(2 * 1024 * 1024),
-        ..Default::default()
-    };
-    let html = net.fetch_text(&page_url, opts).await.ok()?;
-    parse_rutor_item_info_html(&html)
-}
-
-fn parse_rutor_item_info_html(html: &str) -> Option<Value> {
-    use scraper::{Html, Selector};
-    let doc = Html::parse_document(html);
-    let details_sel = Selector::parse("#details").ok()?;
-    let details = doc.select(&details_sel).next()?;
-    let img_sel = Selector::parse("img[src]").ok()?;
-    let mut poster: Option<String> = None;
-    for img in details.select(&img_sel) {
-        let Some(raw_src) = img.value().attr("src") else { continue };
-        let mut src = raw_src.trim().to_string();
-        if src.starts_with("//") {
-            src = format!("https:{src}");
-        }
-        if !src.starts_with("http://") && !src.starts_with("https://") {
-            continue;
-        }
-        let low = src.to_lowercase();
-        if low.contains("imdb.com")
-            || low.contains("rating.kinopoisk")
-            || low.contains("smiley")
-            || low.contains("/icon")
-            || low.contains("/s/")
-            || low.contains("counter")
-            || low.contains("liveinternet")
-            || low.contains("top.mail")
-            || low.contains("/banner")
-            || low.ends_with(".gif")
-            || low.contains(".gif?")
-        {
-            continue;
-        }
-        poster = Some(src);
-        break;
-    }
-
-    // Extract clean plain-text synopsis
-    let mut text = details.text().collect::<Vec<_>>().join(" ");
-    text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for marker in ["О фильме:", "О сериале:", "О мультфильме:", "Описание:", "Сюжет:", "О фильме"] {
-        if let Some(pos) = text.find(marker)
-            && pos < 4000
-        {
-            text = text[pos + marker.len()..].trim_start_matches([':', ' ']).to_string();
-            break;
-        }
-    }
-    if text.chars().count() > 1400 {
-        let cut: String = text.chars().take(1400).collect();
-        text = format!("{}...", cut.trim_end());
-    }
-
-    if poster.is_none() && text.is_empty() {
-        return None;
-    }
-    let mut map = serde_json::Map::new();
-    if let Some(p) = poster {
-        map.insert("logo".into(), json!(p));
-    }
-    if !text.is_empty() {
-        map.insert("description".into(), json!(text));
-    }
-    Some(Value::Object(map))
-}
-
-/// Deduplicates identical large `descriptionHtml` payloads repeated across multi-file
-/// release items (e.g. Rutor series with 39 episodes each carrying a 20–34 KB HTML copy).
-/// Hoists the HTML once to `page.description` to cut JNI / SQLite / RAM usage by ~30x.
-fn compact_page_descriptions(page: &mut PageResult) {
-    if page.items.len() <= 1 {
-        return;
-    }
-    let Some(first_html) = page
-        .items
-        .iter()
-        .find_map(|it| it.description_html.as_deref().filter(|s| s.len() >= 256))
-        .map(|s| s.to_string())
-    else {
-        return;
-    };
-    let match_count = page
-        .items
-        .iter()
-        .filter(|it| it.description_html.as_deref() == Some(first_html.as_str()))
-        .count();
-    if match_count < 2 {
-        return;
-    }
-    let should_hoist = page
-        .description
-        .as_deref()
-        .map(|d| d.trim().len() < 40)
-        .unwrap_or(true);
-    if should_hoist {
-        page.description = Some(first_html.clone());
-    }
-    for it in &mut page.items {
-        if it.description_html.as_deref() == Some(first_html.as_str()) {
-            it.description_html = None;
-        }
     }
 }

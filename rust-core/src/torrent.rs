@@ -19,7 +19,7 @@ use seedpipe_wire::Id20;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -33,9 +33,10 @@ pub struct SeedpipeController {
     total_ram_mb: u64,
     is_low_ram: bool,
     net: NetClient,
+    start_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<Option<RunningSeedpipe>>>,
-    override_cache_mb: Arc<Mutex<i64>>,
-    override_max_peers: Arc<Mutex<i64>>,
+    override_cache_mb: Arc<AtomicI64>,
+    override_max_peers: Arc<AtomicI64>,
 }
 
 struct RunningSeedpipe {
@@ -53,14 +54,18 @@ struct RelayState {
     port: u16,
 }
 
-fn generate_relay_token() -> String {
+fn generate_relay_token() -> Result<String, String> {
     let mut buf = [0u8; 16];
     let rng = SystemRandom::new();
-    if rng.fill(&mut buf).is_err() {
-        let now = crate::models::now_millis();
-        buf[..8].copy_from_slice(&now.to_le_bytes());
-    }
-    hex::encode(buf)
+    rng.fill(&mut buf)
+        .map_err(|_| "CSPRNG failure generating relay token".to_string())?;
+    Ok(hex::encode(buf))
+}
+
+fn ct_eq_relay_token(provided: &[u8], expected: &[u8]) -> bool {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"sergplayer-relay-auth-v1");
+    let expected_tag = ring::hmac::sign(&key, expected);
+    ring::hmac::verify(&key, provided, expected_tag.as_ref()).is_ok()
 }
 
 impl SeedpipeController {
@@ -69,15 +74,16 @@ impl SeedpipeController {
             total_ram_mb,
             is_low_ram,
             net,
+            start_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(None)),
-            override_cache_mb: Arc::new(Mutex::new(0)),
-            override_max_peers: Arc::new(Mutex::new(0)),
+            override_cache_mb: Arc::new(AtomicI64::new(0)),
+            override_max_peers: Arc::new(AtomicI64::new(0)),
         }
     }
 
     pub fn recommended_budget(&self) -> (u64, usize) {
-        let user_mb = self.override_cache_mb.lock().map(|v| *v).unwrap_or(0);
-        let user_peers = self.override_max_peers.lock().map(|v| *v).unwrap_or(0);
+        let user_mb = self.override_cache_mb.load(Ordering::Relaxed);
+        let user_peers = self.override_max_peers.load(Ordering::Relaxed);
         let auto_mb = if self.is_low_ram || self.total_ram_mb <= 1280 {
             28
         } else if self.total_ram_mb <= 2200 {
@@ -93,12 +99,12 @@ impl SeedpipeController {
             80
         };
         let mb = if user_mb > 0 {
-            user_mb.clamp(16, 256) as u64
+            u64::try_from(user_mb.clamp(16, 256)).unwrap_or(auto_mb)
         } else {
             auto_mb
         };
         let peers = if user_peers > 0 {
-            user_peers.clamp(10, 150) as usize
+            usize::try_from(user_peers.clamp(10, 150)).unwrap_or(auto_peers)
         } else {
             auto_peers
         };
@@ -106,12 +112,8 @@ impl SeedpipeController {
     }
 
     pub fn set_config(&self, cache_mb: i64, max_peers: i64) {
-        if let Ok(mut c) = self.override_cache_mb.lock() {
-            *c = cache_mb;
-        }
-        if let Ok(mut p) = self.override_max_peers.lock() {
-            *p = max_peers;
-        }
+        self.override_cache_mb.store(cache_mb, Ordering::Relaxed);
+        self.override_max_peers.store(max_peers, Ordering::Relaxed);
     }
 
     pub fn current_port(&self) -> u16 {
@@ -130,7 +132,14 @@ impl SeedpipeController {
             .unwrap_or_else(|| self.recommended_budget().0)
     }
 
+    // NOT cancel-safe: starts Seedpipe engine and local HTTP listener; serialized by start_lock.
     pub async fn ensure_started(&self) -> Result<u16, String> {
+        if let Ok(g) = self.state.lock()
+            && let Some(r) = g.as_ref()
+        {
+            return Ok(r.port);
+        }
+        let _start_guard = self.start_lock.lock().await;
         if let Ok(g) = self.state.lock()
             && let Some(r) = g.as_ref()
         {
@@ -166,7 +175,7 @@ impl SeedpipeController {
                 .map_err(|e| format!("bind seedpipe http: {e}"))?,
         };
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let relay_token = generate_relay_token();
+        let relay_token = generate_relay_token()?;
 
         let relay_state = RelayState {
             net: self.net.clone(),
@@ -402,18 +411,17 @@ async fn relay_handler(
     Query(q): Query<RelayQuery>,
 ) -> Response {
     // Defense against DNS rebinding and unauthenticated local proxy abuse
-    if let Some(host_val) = req_headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let host_lc = host_val.trim().to_lowercase();
-        let ok_host = host_lc == format!("127.0.0.1:{}", st.port)
-            || host_lc == format!("localhost:{}", st.port)
-            || host_lc == "127.0.0.1"
-            || host_lc == "localhost";
-        if !ok_host {
-            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
-        }
+    let Some(host_val) = req_headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return (StatusCode::FORBIDDEN, "Missing host header").into_response();
+    };
+    let host_lc = host_val.trim().to_lowercase();
+    let ok_host = host_lc == format!("127.0.0.1:{}", st.port)
+        || host_lc == format!("localhost:{}", st.port);
+    if !ok_host {
+        return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
     }
     let provided = q.t.as_deref().unwrap_or("");
-    if st.token.is_empty() || provided.len() != st.token.len() || provided.as_bytes() != st.token.as_bytes() {
+    if st.token.is_empty() || !ct_eq_relay_token(provided.as_bytes(), st.token.as_bytes()) {
         return (StatusCode::UNAUTHORIZED, "Invalid relay token").into_response();
     }
     if !(q.url.starts_with("http://") || q.url.starts_with("https://")) {
@@ -476,7 +484,12 @@ async fn relay_handler(
                     continue;
                 }
                 let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut resp_builder = Response::builder().status(status);
+                let mut resp_builder = Response::builder()
+                    .status(status)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(header::X_FRAME_OPTIONS, "DENY")
+                    .header(header::REFERRER_POLICY, "no-referrer")
+                    .header(header::CACHE_CONTROL, "no-store, max-age=0");
                 for key in [
                     header::CONTENT_TYPE,
                     header::CONTENT_LENGTH,
@@ -494,7 +507,10 @@ async fn relay_handler(
                     .body(Body::from_stream(stream))
                     .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response());
             }
-            Err(e) => return (StatusCode::BAD_GATEWAY, format!("Relay error: {e}")).into_response(),
+            Err(e) => {
+                tracing::error!("relay upstream error: {e}");
+                return (StatusCode::BAD_GATEWAY, "Upstream relay error").into_response();
+            }
         }
     }
     (StatusCode::BAD_GATEWAY, "Too many relay redirects").into_response()

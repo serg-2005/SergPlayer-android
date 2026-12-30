@@ -4,6 +4,7 @@ use encoding_rs::Encoding;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ pub struct NetClient {
     edge: EdgeProxyManager,
     mirrors: MirrorManager,
     poster_dir: PathBuf,
-    timeout_sec: Arc<Mutex<u64>>,
+    timeout_sec: Arc<AtomicU64>,
 }
 
 pub struct RawFetchResponse {
@@ -49,22 +50,29 @@ pub struct HttpFetchOptions {
 
 impl NetClient {
     pub fn new(edge: EdgeProxyManager, mirrors: MirrorManager, cache_dir: &Path) -> Self {
-        let _ = seedpipe_engine::install_crypto_provider();
+        seedpipe_engine::install_crypto_provider();
         let poster_dir = cache_dir.join("posters");
         std::fs::create_dir_all(&poster_dir).ok();
-        let base_client = build_client(None, 25);
+        let base_client = build_client(None, 25).unwrap_or_else(|e| {
+            tracing::error!("build base http client failed: {e}");
+            reqwest::Client::new()
+        });
         let no_redirect_base_client =
-            build_client_with_redirect(None, 25, reqwest::redirect::Policy::none());
+            build_client_with_redirect(None, 25, reqwest::redirect::Policy::none()).unwrap_or_else(|e| {
+                tracing::error!("build no-redirect http client failed: {e}");
+                base_client.clone()
+            });
         let init_proxy = edge.get_config().http_socks_proxy;
         let active_client = if init_proxy.is_empty() {
             base_client.clone()
         } else {
-            build_client(Some(&init_proxy), 25)
+            build_client(Some(&init_proxy), 25).unwrap_or_else(|_| base_client.clone())
         };
         let active_nr_client = if init_proxy.is_empty() {
             no_redirect_base_client.clone()
         } else {
             build_client_with_redirect(Some(&init_proxy), 25, reqwest::redirect::Policy::none())
+                .unwrap_or_else(|_| no_redirect_base_client.clone())
         };
         Self {
             base_client,
@@ -74,14 +82,12 @@ impl NetClient {
             edge,
             mirrors,
             poster_dir,
-            timeout_sec: Arc::new(Mutex::new(20)),
+            timeout_sec: Arc::new(AtomicU64::new(20)),
         }
     }
 
     pub fn set_timeout_sec(&self, sec: u64) {
-        if let Ok(mut t) = self.timeout_sec.lock() {
-            *t = sec.clamp(5, 90);
-        }
+        self.timeout_sec.store(sec.clamp(5, 90), Ordering::Relaxed);
     }
 
     pub fn client(&self) -> reqwest::Client {
@@ -92,7 +98,7 @@ impl NetClient {
             guard.1 = if desired.trim().is_empty() {
                 self.base_client.clone()
             } else {
-                build_client(Some(desired.trim()), 25)
+                build_client(Some(desired.trim()), 25).unwrap_or_else(|_| self.base_client.clone())
             };
         }
         guard.1.clone()
@@ -114,6 +120,7 @@ impl NetClient {
                     25,
                     reqwest::redirect::Policy::none(),
                 )
+                .unwrap_or_else(|_| self.no_redirect_base_client.clone())
             };
         }
         guard.1.clone()
@@ -121,6 +128,17 @@ impl NetClient {
 
     pub fn plain_client(&self) -> reqwest::Client {
         self.base_client.clone()
+    }
+
+    async fn check_public_target(&self, url: &str) -> Result<(), String> {
+        let has_proxy = !self.edge.get_config().http_socks_proxy.trim().is_empty();
+        if has_proxy {
+            if EdgeProxyManager::is_private_url_static(url) {
+                return Err("Blocked private/local URL".to_string());
+            }
+            return Ok(());
+        }
+        EdgeProxyManager::check_public_url(url).await
     }
 
     pub async fn fetch_text(&self, raw_url: &str, opts: HttpFetchOptions) -> Result<String, String> {
@@ -134,6 +152,8 @@ impl NetClient {
 
     /// Streams an HTTP download directly to a file on disk without buffering the full body in RAM
     /// (critical for 35+ MB `.xml.gz` EPG feeds on 1 GB RAM Android TV boxes).
+    /// Validates initial URL and every redirect hop against SSRF rules.
+    // NOT cancel-safe: cancels mid-stream; partial file may remain until overwritten.
     pub async fn download_to_file(
         &self,
         url: &str,
@@ -142,34 +162,76 @@ impl NetClient {
         max_bytes: usize,
     ) -> Result<usize, String> {
         use futures::StreamExt;
-        use std::io::Write;
-        let client = self.client();
-        let resp = client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, DEFAULT_UA)
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await
-            .map_err(|e| if e.is_timeout() { "timeout".to_string() } else { e.to_string() })?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
+        use tokio::io::AsyncWriteExt;
+
+        let client = self.no_redirect_client();
+        let mut cur_url = url.to_string();
+        let mut final_resp = None;
+
+        for _hop in 0..8usize {
+            self.check_public_target(&cur_url).await?;
+            let resp = client
+                .get(&cur_url)
+                .header(reqwest::header::USER_AGENT, DEFAULT_UA)
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+                .map_err(|e| if e.is_timeout() { "timeout".to_string() } else { e.to_string() })?;
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            {
+                cur_url = if let Ok(base) = reqwest::Url::parse(resp.url().as_str()) {
+                    base.join(loc).map(|u| u.to_string()).unwrap_or_else(|_| loc.to_string())
+                } else {
+                    loc.to_string()
+                };
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            final_resp = Some(resp);
+            break;
         }
+        let resp = final_resp.ok_or_else(|| "Too many redirects".to_string())?;
+
         if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let mut file = std::fs::File::create(dest).map_err(|e| format!("create tmp: {e}"))?;
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| format!("create tmp: {e}"))?;
         let mut total = 0usize;
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("read stream: {e}"))?;
-            total += chunk.len();
-            if total > max_bytes {
-                let _ = std::fs::remove_file(dest);
-                return Err("Response too large".to_string());
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(format!("read stream: {e}"));
+                }
+            };
+            total = match total.checked_add(chunk.len()) {
+                Some(t) if t <= max_bytes => t,
+                _ => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err("Response too large".to_string());
+                }
+            };
+            if let Err(e) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(format!("write tmp: {e}"));
             }
-            file.write_all(&chunk).map_err(|e| format!("write tmp: {e}"))?;
         }
-        file.flush().map_err(|e| format!("flush tmp: {e}"))?;
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(format!("flush tmp: {e}"));
+        }
         Ok(total)
     }
 
@@ -177,7 +239,7 @@ impl NetClient {
     /// (matches webOS loopback proxy JSON envelope used by `cookies: true` parsers like NNM-Club,
     /// Filmix auth/POST, and Rutor `.torrent` binary downloads, as well as global `fetch()`).
     pub async fn fetch_raw_envelope(&self, raw_url: &str, opts: &HttpFetchOptions) -> Result<RawFetchResponse, String> {
-        if opts.block_private && EdgeProxyManager::is_private_url_or_dns(raw_url).await {
+        if opts.block_private && EdgeProxyManager::is_private_url_static(raw_url) {
             return Err("Blocked private/local URL".to_string());
         }
         let (candidates, mirror_edge_policy) = if opts.skip_mirrors {
@@ -190,7 +252,7 @@ impl NetClient {
         let disable_edge_policy = mirror_edge_policy == "force_off" && !opts.force_edge;
         let primary_target = candidates.first().map(|s| s.as_str()).unwrap_or(raw_url);
         let force_edge_policy = raw_force_edge && self.edge.is_candidate_url(primary_target, true);
-        let default_timeout_ms = self.timeout_sec.lock().map(|t| *t * 1000).unwrap_or(20_000);
+        let default_timeout_ms = self.timeout_sec.load(Ordering::Relaxed).saturating_mul(1000);
         let timeout_ms = opts.timeout_ms.unwrap_or(default_timeout_ms).clamp(2000, 90_000);
         let max_bytes = opts.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
         let method = if opts.method.is_empty() { "GET" } else { opts.method.as_str() };
@@ -200,17 +262,15 @@ impl NetClient {
         if edge_cfg.mode == "custom_proxy_template"
             && !disable_edge_policy
             && !has_sensitive_auth(primary_target, method, &opts.headers, opts.body.as_deref(), opts.with_cookies)
+            && let Some(primary) = candidates.first()
+            && let Some(proxied) = EdgeProxyManager::apply_template(&edge_cfg.custom_proxy_template, primary)
         {
-            if let Some(primary) = candidates.first() {
-                if let Some(proxied) = EdgeProxyManager::apply_template(&edge_cfg.custom_proxy_template, primary) {
-                    match self
-                        .do_single_fetch_raw(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.with_cookies, opts.block_private)
-                        .await
-                    {
-                        Ok(r) => return Ok(r),
-                        Err(e) => last_err = e,
-                    }
-                }
+            match self
+                .do_single_fetch_raw(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.with_cookies, opts.block_private)
+                .await
+            {
+                Ok(r) => return Ok(r),
+                Err(e) => last_err = e,
             }
         }
 
@@ -233,39 +293,40 @@ impl NetClient {
         }
 
         // 3) Edge Gateway cascade (send ONLY gateway key + Content-Type to gateway host; unwrap raw=1 JSON envelope!)
-        if !disable_edge_policy && let Some(target) = candidates.first() {
-            if self.edge.is_candidate_url(target, force_edge_policy) {
-                let ordered = self.edge.ordered_gateways(target, None);
-                let mut gw_headers = HashMap::new();
-                if method.eq_ignore_ascii_case("POST") {
-                    for (k, v) in &opts.headers {
-                        if k.eq_ignore_ascii_case("content-type") {
-                            gw_headers.insert("Content-Type".to_string(), v.clone());
-                        }
+        if !disable_edge_policy
+            && let Some(target) = candidates.first()
+            && self.edge.is_candidate_url(target, force_edge_policy)
+        {
+            let ordered = self.edge.ordered_gateways(target, None);
+            let mut gw_headers = HashMap::new();
+            if method.eq_ignore_ascii_case("POST") {
+                for (k, v) in &opts.headers {
+                    if k.eq_ignore_ascii_case("content-type") {
+                        gw_headers.insert("Content-Type".to_string(), v.clone());
                     }
                 }
-                for (i, gw) in ordered.iter().enumerate() {
-                    let gw_url = EdgeProxyManager::build_proxy_url(
-                        &gw.url,
-                        target,
-                        if opts.headers.is_empty() { None } else { Some(&opts.headers) },
-                        method,
-                        true,
-                    );
-                    let gw_key = gw.gateway_key.as_deref().unwrap_or(&edge_cfg.gateway_key);
-                    let hop_ms = if i + 1 == ordered.len() { 10_000 } else { 4800 };
-                    match self
-                        .do_single_fetch_raw(&gw_url, method, &gw_headers, opts.body.as_deref(), hop_ms, max_bytes, Some(gw_key), false, true)
-                        .await
-                    {
-                        Ok(r) => {
-                            self.edge.mark_success(gw);
-                            return Ok(unwrap_edge_raw_envelope(r, target));
-                        }
-                        Err(e) => {
-                            self.edge.mark_failed(gw);
-                            last_err = format!("Edge {}: {e}", gw.name);
-                        }
+            }
+            for (i, gw) in ordered.iter().enumerate() {
+                let gw_url = EdgeProxyManager::build_proxy_url(
+                    &gw.url,
+                    target,
+                    if opts.headers.is_empty() { None } else { Some(&opts.headers) },
+                    method,
+                    true,
+                );
+                let gw_key = gw.gateway_key.as_deref().unwrap_or(&edge_cfg.gateway_key);
+                let hop_ms = if i + 1 == ordered.len() { 10_000 } else { 4800 };
+                match self
+                    .do_single_fetch_raw(&gw_url, method, &gw_headers, opts.body.as_deref(), hop_ms, max_bytes, Some(gw_key), false, true)
+                    .await
+                {
+                    Ok(r) => {
+                        self.edge.mark_success(gw);
+                        return Ok(unwrap_edge_raw_envelope(r, target));
+                    }
+                    Err(e) => {
+                        self.edge.mark_failed(gw);
+                        last_err = format!("Edge {}: {e}", gw.name);
                     }
                 }
             }
@@ -279,7 +340,7 @@ impl NetClient {
     }
 
     async fn fetch_bytes_with_ct(&self, raw_url: &str, opts: &HttpFetchOptions) -> Result<(Vec<u8>, Option<String>), String> {
-        if opts.block_private && EdgeProxyManager::is_private_url_or_dns(raw_url).await {
+        if opts.block_private && EdgeProxyManager::is_private_url_static(raw_url) {
             return Err("Blocked private/local URL".to_string());
         }
         let (candidates, mirror_edge_policy) = if opts.skip_mirrors {
@@ -293,7 +354,7 @@ impl NetClient {
         let disable_edge_policy = mirror_edge_policy == "force_off" && !opts.force_edge;
         let primary_target = candidates.first().map(|s| s.as_str()).unwrap_or(raw_url);
         let force_edge_policy = raw_force_edge && self.edge.is_candidate_url(primary_target, true);
-        let default_timeout_ms = self.timeout_sec.lock().map(|t| *t * 1000).unwrap_or(20_000);
+        let default_timeout_ms = self.timeout_sec.load(Ordering::Relaxed).saturating_mul(1000);
         let timeout_ms = opts.timeout_ms.unwrap_or(default_timeout_ms).clamp(2000, 90_000);
         let max_bytes = opts.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
         let method = if opts.method.is_empty() {
@@ -308,14 +369,12 @@ impl NetClient {
         if edge_cfg.mode == "custom_proxy_template"
             && !disable_edge_policy
             && !has_sensitive_auth(primary_target, method, &opts.headers, opts.body.as_deref(), opts.with_cookies)
+            && let Some(primary) = candidates.first()
+            && let Some(proxied) = EdgeProxyManager::apply_template(&edge_cfg.custom_proxy_template, primary)
         {
-            if let Some(primary) = candidates.first() {
-                if let Some(proxied) = EdgeProxyManager::apply_template(&edge_cfg.custom_proxy_template, primary) {
-                    match self.do_single_fetch(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.block_private).await {
-                        Ok(b) => return Ok(b),
-                        Err(e) => last_err = e,
-                    }
-                }
+            match self.do_single_fetch(&proxied, method, &opts.headers, opts.body.as_deref(), timeout_ms, max_bytes, None, opts.block_private).await {
+                Ok(b) => return Ok(b),
+                Err(e) => last_err = e,
             }
         }
 
@@ -334,13 +393,12 @@ impl NetClient {
                     Ok(b) => return Ok(b),
                     Err(e) => {
                         // Also fail over catalog primary -> GitHub catalog mirror immediately
-                        if let Some(gh) = EdgeProxyManager::catalog_mirror_url(cand) {
-                            if let Ok(b) = self
+                        if let Some(gh) = EdgeProxyManager::catalog_mirror_url(cand)
+                            && let Ok(b) = self
                                 .do_single_fetch(&gh, method, &opts.headers, opts.body.as_deref(), per_try_ms.max(12_000), max_bytes, None, opts.block_private)
                                 .await
-                            {
-                                return Ok(b);
-                            }
+                        {
+                            return Ok(b);
                         }
                         last_err = e;
                     }
@@ -349,51 +407,52 @@ impl NetClient {
         }
 
         // 3) Edge Gateway cascade failover (only send gateway key + Content-Type to gateway host!)
-        if !disable_edge_policy && let Some(target) = candidates.first() {
-            if self.edge.is_candidate_url(target, force_edge_policy) {
-                let ordered = self.edge.ordered_gateways(target, None);
-                let mut gw_headers = HashMap::new();
-                if method.eq_ignore_ascii_case("POST") {
-                    for (k, v) in &opts.headers {
-                        if k.eq_ignore_ascii_case("content-type") {
-                            gw_headers.insert("Content-Type".to_string(), v.clone());
-                        }
+        if !disable_edge_policy
+            && let Some(target) = candidates.first()
+            && self.edge.is_candidate_url(target, force_edge_policy)
+        {
+            let ordered = self.edge.ordered_gateways(target, None);
+            let mut gw_headers = HashMap::new();
+            if method.eq_ignore_ascii_case("POST") {
+                for (k, v) in &opts.headers {
+                    if k.eq_ignore_ascii_case("content-type") {
+                        gw_headers.insert("Content-Type".to_string(), v.clone());
                     }
                 }
-                for (i, gw) in ordered.iter().enumerate() {
-                    let gw_url = EdgeProxyManager::build_proxy_url(
-                        &gw.url,
-                        target,
-                        if opts.headers.is_empty() { None } else { Some(&opts.headers) },
+            }
+            for (i, gw) in ordered.iter().enumerate() {
+                let gw_url = EdgeProxyManager::build_proxy_url(
+                    &gw.url,
+                    target,
+                    if opts.headers.is_empty() { None } else { Some(&opts.headers) },
+                    method,
+                    opts.with_cookies,
+                );
+                let gw_key = gw
+                    .gateway_key
+                    .as_deref()
+                    .unwrap_or(&edge_cfg.gateway_key);
+                let hop_ms = if i + 1 == ordered.len() { 10_000 } else { 4800 };
+                match self
+                    .do_single_fetch(
+                        &gw_url,
                         method,
-                        opts.with_cookies,
-                    );
-                    let gw_key = gw
-                        .gateway_key
-                        .as_deref()
-                        .unwrap_or(&edge_cfg.gateway_key);
-                    let hop_ms = if i + 1 == ordered.len() { 10_000 } else { 4800 };
-                    match self
-                        .do_single_fetch(
-                            &gw_url,
-                            method,
-                            &gw_headers,
-                            opts.body.as_deref(),
-                            hop_ms,
-                            max_bytes,
-                            Some(gw_key),
-                            true,
-                        )
-                        .await
-                    {
-                        Ok(b) => {
-                            self.edge.mark_success(gw);
-                            return Ok(b);
-                        }
-                        Err(e) => {
-                            self.edge.mark_failed(gw);
-                            last_err = format!("Edge {}: {e}", gw.name);
-                        }
+                        &gw_headers,
+                        opts.body.as_deref(),
+                        hop_ms,
+                        max_bytes,
+                        Some(gw_key),
+                        true,
+                    )
+                    .await
+                {
+                    Ok(b) => {
+                        self.edge.mark_success(gw);
+                        return Ok(b);
+                    }
+                    Err(e) => {
+                        self.edge.mark_failed(gw);
+                        last_err = format!("Edge {}: {e}", gw.name);
                     }
                 }
             }
@@ -402,7 +461,7 @@ impl NetClient {
         Err(last_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "internal HTTP transport helper; refactored in Stage 3")]
     async fn do_single_fetch(
         &self,
         url: &str,
@@ -414,6 +473,9 @@ impl NetClient {
         gateway_key: Option<&str>,
         block_private: bool,
     ) -> Result<(Vec<u8>, Option<String>), String> {
+        if block_private {
+            self.check_public_target(url).await?;
+        }
         let client = self.no_redirect_client();
         let origin_host = reqwest::Url::parse(url)
             .ok()
@@ -484,8 +546,8 @@ impl NetClient {
                 } else {
                     loc.to_string()
                 };
-                if block_private && EdgeProxyManager::is_private_url_or_dns(&next_url).await {
-                    return Err("Blocked redirect to private/local URL".to_string());
+                if block_private {
+                    self.check_public_target(&next_url).await?;
                 }
                 let next_host = reqwest::Url::parse(&next_url)
                     .ok()
@@ -494,7 +556,7 @@ impl NetClient {
                     crossed_origin = true;
                 }
                 cur_url = next_url;
-                if matches!(status.as_u16(), 301 | 302 | 303) {
+                if matches!(status.as_u16(), 301..=303) {
                     cur_method = "GET".to_string();
                     cur_body = None;
                 }
@@ -515,7 +577,7 @@ impl NetClient {
         Err("Too many redirects".to_string())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "internal raw HTTP transport helper; refactored in Stage 3")]
     async fn do_single_fetch_raw(
         &self,
         url: &str,
@@ -528,6 +590,9 @@ impl NetClient {
         collect_redirect_cookies: bool,
         block_private: bool,
     ) -> Result<RawFetchResponse, String> {
+        if block_private {
+            self.check_public_target(url).await?;
+        }
         // Always use Policy::none() so every redirect hop is SSRF-checked and strips cross-host auth
         let client = self.no_redirect_client();
 
@@ -635,8 +700,8 @@ impl NetClient {
                 } else {
                     loc.clone()
                 };
-                if block_private && EdgeProxyManager::is_private_url_or_dns(&next_url).await {
-                    return Err("Blocked redirect to private/local URL".to_string());
+                if block_private {
+                    self.check_public_target(&next_url).await?;
                 }
                 let next_host = reqwest::Url::parse(&next_url)
                     .ok()
@@ -645,7 +710,7 @@ impl NetClient {
                     crossed_origin = true;
                 }
                 cur_url = next_url;
-                if matches!(status, 301 | 302 | 303) {
+                if matches!(status, 301..=303) {
                     cur_method = "GET".to_string();
                     cur_body = None;
                 }
@@ -664,6 +729,7 @@ impl NetClient {
         Err("Too many redirects".to_string())
     }
 
+    // cancel-safe: reads/writes cached poster via tokio::fs; cancellation leaves no corrupted cache.
     pub async fn fetch_image_cached(&self, raw_url: &str) -> Result<Vec<u8>, String> {
         let mut trimmed = raw_url.trim().to_string();
         if trimmed.starts_with("//") {
@@ -672,12 +738,12 @@ impl NetClient {
         if trimmed.is_empty() || !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             return Err("Invalid image URL".into());
         }
-        if EdgeProxyManager::is_private_url_or_dns(&trimmed).await {
+        if EdgeProxyManager::is_private_url_static(&trimmed) {
             return Err("Blocked private/local image URL".into());
         }
         let cache_key = format!("{:016x}", hash64(&trimmed));
         let path = self.poster_dir.join(cache_key);
-        if let Ok(bytes) = std::fs::read(&path)
+        if let Ok(bytes) = tokio::fs::read(&path).await
             && is_valid_image_bytes(&bytes)
         {
             return Ok(bytes);
@@ -763,8 +829,8 @@ impl NetClient {
 
         let bytes = fetched?;
         if is_valid_image_bytes(&bytes) {
-            let _ = std::fs::write(&path, &bytes);
-            self.prune_poster_cache_if_needed();
+            let _ = tokio::fs::write(&path, &bytes).await;
+            self.prune_poster_cache_if_needed().await;
         }
         Ok(bytes)
     }
@@ -774,9 +840,7 @@ impl NetClient {
         url: &str,
         opts: &HttpFetchOptions,
     ) -> Result<Vec<u8>, String> {
-        if EdgeProxyManager::is_private_url_or_dns(url).await {
-            return Err("Blocked private/local image URL".into());
-        }
+        self.check_public_target(url).await?;
         self.do_single_fetch(
             url,
             "GET",
@@ -799,19 +863,19 @@ impl NetClient {
         }
     }
 
-    fn prune_poster_cache_if_needed(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.poster_dir) else {
+    async fn prune_poster_cache_if_needed(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.poster_dir).await else {
             return;
         };
         let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
         let mut total: u64 = 0;
-        for e in entries.flatten() {
-            if let Ok(meta) = e.metadata()
+        while let Ok(Some(e)) = entries.next_entry().await {
+            if let Ok(meta) = e.metadata().await
                 && meta.is_file()
             {
                 let len = meta.len();
                 let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                total += len;
+                total = total.saturating_add(len);
                 files.push((e.path(), len, mtime));
             }
         }
@@ -823,7 +887,7 @@ impl NetClient {
             if total <= MAX_POSTER_CACHE_BYTES / 2 {
                 break;
             }
-            if std::fs::remove_file(&p).is_ok() {
+            if tokio::fs::remove_file(&p).await.is_ok() {
                 total = total.saturating_sub(len);
             }
         }
@@ -911,7 +975,7 @@ async fn read_response_limited(mut resp: reqwest::Response, max_bytes: usize) ->
     Ok(out)
 }
 
-fn build_client(proxy_url: Option<&str>, timeout_sec: u64) -> reqwest::Client {
+fn build_client(proxy_url: Option<&str>, timeout_sec: u64) -> Result<reqwest::Client, String> {
     build_client_with_redirect(proxy_url, timeout_sec, reqwest::redirect::Policy::limited(8))
 }
 
@@ -919,15 +983,15 @@ fn build_client_with_redirect(
     proxy_url: Option<&str>,
     timeout_sec: u64,
     redirect_policy: reqwest::redirect::Policy,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, String> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "rustls 0.23 builder_with_provider needed for explicit ring provider")]
     let tls_cfg = rustls::ClientConfig::builder_with_provider(
         std::sync::Arc::new(rustls::crypto::ring::default_provider()),
     )
     .with_safe_default_protocol_versions()
-    .expect("rustls default protocols")
+    .map_err(|e| format!("rustls config: {e}"))?
     .with_root_certificates(root_store)
     .with_no_client_auth();
     let mut builder = reqwest::Client::builder()
@@ -942,7 +1006,7 @@ fn build_client_with_redirect(
     {
         builder = builder.proxy(proxy);
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    builder.build().map_err(|e| format!("reqwest client build: {e}"))
 }
 
 /// Unwrap Edge Gateway `raw=1` JSON envelope so `js_runtime.rs` never double-wraps it.
@@ -954,7 +1018,11 @@ fn unwrap_edge_raw_envelope(resp: RawFetchResponse, target_url: &str) -> RawFetc
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
             && v.get("bodyBase64").and_then(|x| x.as_str()).is_some()
         {
-            let inner_status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(resp.status as u64) as u16;
+            let inner_status = v
+                .get("status")
+                .and_then(|x| x.as_u64())
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(resp.status);
             let inner_b64 = v.get("bodyBase64").and_then(|x| x.as_str()).unwrap_or("");
             let inner_body = base64::engine::general_purpose::STANDARD
                 .decode(inner_b64)
@@ -1062,18 +1130,24 @@ fn sniff_markup_charset(head: &str) -> Option<String> {
         && let Some(end) = lower[pos..].find("?>")
     {
         let decl = &lower[pos..pos + end];
-        if let Some(epos) = decl.find("encoding=") {
-            let rest = decl[epos + 9..].trim_start_matches(['"', '\'', ' ']);
+        if let Some(epos) = decl.find("encoding=")
+            && let Some(after) = decl.get(epos + 9..)
+        {
+            let rest = after.trim_start_matches(['"', '\'', ' ']);
             let end_q = rest.find(['"', '\'', ' ', '?']).unwrap_or(rest.len());
-            let cs = rest[..end_q].trim();
-            if !cs.is_empty() {
-                return Some(cs.to_string());
+            if let Some(raw_cs) = rest.get(..end_q) {
+                let cs = raw_cs.trim();
+                if !cs.is_empty() {
+                    return Some(cs.to_string());
+                }
             }
         }
     }
     if let Some(pos) = lower.find("<meta") {
-        let slice = &lower[pos..lower.len().min(pos + 1500)];
-        if let Some(cs) = extract_charset_param(slice) {
+        let end = lower.floor_char_boundary(lower.len().min(pos.saturating_add(1500)));
+        if let Some(slice) = lower.get(pos..end)
+            && let Some(cs) = extract_charset_param(slice)
+        {
             return Some(cs);
         }
     }

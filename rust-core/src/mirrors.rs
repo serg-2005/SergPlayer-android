@@ -324,6 +324,7 @@ fn replace_origin(raw_url: &str, mirror_base: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

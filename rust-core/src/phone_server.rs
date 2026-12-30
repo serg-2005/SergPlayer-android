@@ -8,11 +8,13 @@ use crate::models::{SourceRecord, UserParserRecord, now_millis, now_unix};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::{Html, IntoResponse},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -32,17 +34,80 @@ struct PhoneState {
     on_parser_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
-fn generate_session_token() -> String {
+fn ct_eq_secret(provided: &[u8], expected: &[u8]) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"sergplayer-phone-auth-v1");
+    let expected_tag = hmac::sign(&key, expected);
+    hmac::verify(&key, provided, expected_tag.as_ref()).is_ok()
+}
+
+fn generate_session_token() -> Result<String, String> {
     let mut buf = [0u8; 16];
     let rng = SystemRandom::new();
-    if rng.fill(&mut buf).is_err() {
-        let now = now_millis();
-        buf[..8].copy_from_slice(&now.to_le_bytes());
-    }
-    hex::encode(buf)
+    rng.fill(&mut buf)
+        .map_err(|_| "CSPRNG failure generating phone session token".to_string())?;
+    Ok(hex::encode(buf))
+}
+
+async fn owasp_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.remove(header::SERVER);
+    headers.remove(HeaderName::from_static("x-powered-by"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    headers.insert(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-dns-prefetch-control"),
+        HeaderValue::from_static("off"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-permitted-cross-domain-policies"),
+        HeaderValue::from_static("none"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; object-src 'none'; frame-ancestors 'none'",
+        ),
+    );
+    resp
 }
 
 fn check_phone_auth(st: &PhoneState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Missing Host header"})),
+        ));
+    };
+    let host_lc = host_val.trim().to_lowercase();
+    let expected_host = st.allowed_origin.trim_start_matches("http://").to_lowercase();
+    let loopback_host = format!("127.0.0.1:{}", st.port);
+    let localhost_host = format!("localhost:{}", st.port);
+    if host_lc != expected_host && host_lc != loopback_host && host_lc != localhost_host {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Invalid Host"})),
+        ));
+    }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let orig = origin.trim().trim_end_matches('/');
         let loopback_origin = format!("http://127.0.0.1:{}", st.port);
@@ -57,10 +122,7 @@ fn check_phone_auth(st: &PhoneState, headers: &HeaderMap) -> Result<(), (StatusC
         .get("x-sp-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if st.token.is_empty()
-        || provided.len() != st.token.len()
-        || provided.as_bytes() != st.token.as_bytes()
-    {
+    if st.token.is_empty() || !ct_eq_secret(provided.as_bytes(), st.token.as_bytes()) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"ok": false, "error": "Unauthorized: scan the QR code again"})),
@@ -94,6 +156,7 @@ impl PhoneServerManager {
         }
     }
 
+    // NOT cancel-safe: binds an ephemeral socket and spawns the phone HTTP server task.
     pub async fn start(
         &self,
         db: Database,
@@ -104,8 +167,8 @@ impl PhoneServerManager {
             .await
             .map_err(|e| format!("phone bind: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let ip = local_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
-        let token = generate_session_token();
+        let ip = local_ipv4().await.unwrap_or_else(|| "127.0.0.1".to_string());
+        let token = generate_session_token()?;
         let allowed_origin = format!("http://{ip}:{port}");
         let url = format!("{allowed_origin}/?t={token}");
 
@@ -123,6 +186,7 @@ impl PhoneServerManager {
             .route("/api/playlist/delete", post(delete_playlist_api))
             .route("/api/parser", post(add_parser))
             .route("/api/parser-zip", post(add_parser_zip))
+            .layer(middleware::from_fn(owasp_headers_middleware))
             .with_state(state);
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -160,6 +224,12 @@ impl PhoneServerManager {
     }
 }
 
+impl Default for PhoneServerManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 async fn index_page() -> Html<&'static str> {
     Html(PHONE_HTML)
 }
@@ -188,10 +258,19 @@ async fn list_sources_api(
     if let Err(err) = check_phone_auth(&st, &headers) {
         return err;
     }
+    let db = st.db.clone();
+    let sources = match tokio::task::spawn_blocking(move || db.list_sources()).await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!("phone list_sources join failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to load sources"})),
+            );
+        }
+    };
     // Strip credentials (username/password) from LAN API responses
-    let list: Vec<serde_json::Value> = st
-        .db
-        .list_sources()
+    let list: Vec<serde_json::Value> = sources
         .into_iter()
         .map(|s| {
             serde_json::json!({
@@ -218,12 +297,24 @@ async fn delete_playlist_api(
     if let Err(err) = check_phone_auth(&st, &headers) {
         return err;
     }
-    match st.db.delete_source(&req.id) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": e})),
-        ),
+    let db = st.db.clone();
+    let id = req.id;
+    match tokio::task::spawn_blocking(move || db.delete_source(&id)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
+        Ok(Err(e)) => {
+            tracing::error!("phone delete_source failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to delete source"})),
+            )
+        }
+        Err(e) => {
+            tracing::error!("phone delete_source join failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to delete source"})),
+            )
+        }
     }
 }
 
@@ -272,15 +363,27 @@ async fn add_playlist(
         username: req.username.filter(|s| !s.trim().is_empty()),
         password: req.password.filter(|s| !s.trim().is_empty()),
     };
-    match st.db.upsert_source(&rec) {
-        Ok(()) => (
+    let rec_id = rec.id.clone();
+    let db = st.db.clone();
+    match tokio::task::spawn_blocking(move || db.upsert_source(&rec)).await {
+        Ok(Ok(())) => (
             StatusCode::OK,
-            Json(serde_json::json!({"ok": true, "id": rec.id})),
+            Json(serde_json::json!({"ok": true, "id": rec_id})),
         ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": e})),
-        ),
+        Ok(Err(e)) => {
+            tracing::error!("phone upsert_source failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to save playlist"})),
+            )
+        }
+        Err(e) => {
+            tracing::error!("phone upsert_source join failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to save playlist"})),
+            )
+        }
     }
 }
 
@@ -304,18 +407,29 @@ async fn add_parser_zip(
             Json(serde_json::json!({"ok": false, "error": "ZIP package exceeds 8 MiB limit"})),
         );
     }
-    match install_zip_parser(&st.db, &body) {
-        Ok(rec) => {
+    let db = st.db.clone();
+    match tokio::task::spawn_blocking(move || install_zip_parser(&db, &body)).await {
+        Ok(Ok(rec)) => {
             (st.on_parser_changed)();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"ok": true, "id": rec.id, "name": rec.name})),
             )
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": e})),
-        ),
+        Ok(Err(e)) => {
+            tracing::warn!("phone install_zip_parser rejected: {e}");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": "Invalid parser ZIP package"})),
+            )
+        }
+        Err(e) => {
+            tracing::error!("phone install_zip_parser join failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to install parser"})),
+            )
+        }
     }
 }
 
@@ -367,9 +481,10 @@ async fn add_parser(
         );
     }
     if let Err(e) = validate_user_parser_id(&id) {
+        tracing::warn!("phone parser id rejected: {e}");
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": e})),
+            Json(serde_json::json!({"ok": false, "error": "Invalid or reserved parser ID"})),
         );
     }
     let name = req
@@ -397,24 +512,36 @@ async fn add_parser(
         builtin: false,
         installed_at: now_unix(),
     };
-    match st.db.upsert_user_parser(&rec, &req.code) {
-        Ok(()) => {
+    let db = st.db.clone();
+    let code = req.code;
+    match tokio::task::spawn_blocking(move || db.upsert_user_parser(&rec, &code)).await {
+        Ok(Ok(())) => {
             (st.on_parser_changed)();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"ok": true, "id": id})),
             )
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": e})),
-        ),
+        Ok(Err(e)) => {
+            tracing::error!("phone upsert_user_parser failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to save parser"})),
+            )
+        }
+        Err(e) => {
+            tracing::error!("phone upsert_user_parser join failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": "Failed to save parser"})),
+            )
+        }
     }
 }
 
-fn local_ipv4() -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
+async fn local_ipv4() -> Option<String> {
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.connect("8.8.8.8:80").await.ok()?;
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 

@@ -1,9 +1,19 @@
 use crate::db::Database;
 use crate::models::{EdgeConfig, EdgeGatewayNode, ProbeResult, now_unix};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use url::Url;
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
+static PUBLIC_DNS_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn public_dns_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    PUBLIC_DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub const DEFAULT_GATEWAY_KEY: &str = "sp4gw_9f3c7a2e5b1d8046";
 pub const CATALOG_PRIMARY_ORIGIN: &str = "https://sergplayer-catalog.alconet.workers.dev/";
@@ -135,7 +145,7 @@ pub fn default_gateways() -> Vec<EdgeGatewayNode> {
 pub struct EdgeProxyManager {
     db: Database,
     cooldowns: Arc<Mutex<HashMap<String, i64>>>,
-    rr_counter: Arc<Mutex<usize>>,
+    rr_counter: Arc<AtomicUsize>,
 }
 
 impl EdgeProxyManager {
@@ -143,7 +153,7 @@ impl EdgeProxyManager {
         let mgr = Self {
             db,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
-            rr_counter: Arc::new(Mutex::new(0)),
+            rr_counter: Arc::new(AtomicUsize::new(0)),
         };
         if mgr.db.list_edge_gateways().is_empty() {
             mgr.db.replace_edge_gateways(&default_gateways()).ok();
@@ -226,11 +236,9 @@ impl EdgeProxyManager {
     }
 
     pub fn catalog_mirror_url(raw_url: &str) -> Option<String> {
-        if let Some(rest) = raw_url.strip_prefix(CATALOG_PRIMARY_ORIGIN) {
-            Some(format!("{CATALOG_GITHUB_MIRROR}{rest}"))
-        } else {
-            None
-        }
+        raw_url
+            .strip_prefix(CATALOG_PRIMARY_ORIGIN)
+            .map(|rest| format!("{CATALOG_GITHUB_MIRROR}{rest}"))
     }
 
     pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
@@ -267,8 +275,19 @@ impl EdgeProxyManager {
         }
     }
 
+    fn strip_bracketed_host(host: &str) -> Option<&str> {
+        let trimmed = host.trim();
+        if trimmed.starts_with('[') || trimmed.ends_with(']') {
+            trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        } else {
+            Some(trimmed)
+        }
+    }
+
     pub fn is_private_host(host: &str) -> bool {
-        let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let Some(trimmed) = Self::strip_bracketed_host(host) else {
+            return true;
+        };
         let h = trimmed.to_lowercase();
         if h.is_empty()
             || h == "localhost"
@@ -283,10 +302,21 @@ impl EdgeProxyManager {
             return Self::is_private_ip(ip);
         }
         // Catch numeric-only IPv4 shorthands (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
-        if h.starts_with("0x") || h.chars().all(|c| c.is_ascii_digit()) {
+        h.starts_with("0x") || h.chars().all(|c| c.is_ascii_digit())
+    }
+
+    /// Static SSRF check (scheme + hostname/IP literal rules) without DNS lookup.
+    pub fn is_private_url_static(raw_url: &str) -> bool {
+        let Ok(parsed) = Url::parse(raw_url) else {
+            return true;
+        };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return true;
         }
-        false
+        let Some(host) = parsed.host_str() else {
+            return true;
+        };
+        Self::is_private_host(host)
     }
 
     pub fn is_loopback_or_metadata_ip(ip: std::net::IpAddr) -> bool {
@@ -313,31 +343,100 @@ impl EdgeProxyManager {
         }
     }
 
-    /// Checks static host rules AND DNS resolution to block SSRF to loopback, link-local
-    /// metadata (169.254.169.254), and RFC1918/ULA private ranges.
-    pub async fn is_private_url_or_dns(raw_url: &str) -> bool {
+    /// Validates that `raw_url` uses `http`/`https`, is not statically private/local,
+    /// and resolves via DNS exclusively to public IP addresses (fail-closed).
+    /// Distinguishes genuine SSRF blocks from transient DNS errors and caches verified
+    /// public hostnames for 60s to avoid Bionic `getaddrinfo` storms on Android TV.
+    pub async fn check_public_url(raw_url: &str) -> Result<(), String> {
         let Ok(parsed) = Url::parse(raw_url) else {
-            return true;
+            return Err("Blocked private/local URL".to_string());
         };
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return true;
+            return Err("Blocked private/local URL".to_string());
         }
         let Some(host) = parsed.host_str() else {
-            return true;
+            return Err("Blocked private/local URL".to_string());
         };
         if Self::is_private_host(host) {
-            return true;
+            tracing::warn!("SSRF check blocked static private host={host}");
+            return Err("Blocked private/local URL".to_string());
         }
+        let Some(clean_host) = Self::strip_bracketed_host(host) else {
+            return Err("Blocked private/local URL".to_string());
+        };
+        // Literal public IPs need no DNS lookup
+        if clean_host.parse::<std::net::IpAddr>().is_ok() {
+            return Ok(());
+        }
+
+        let cache_key = clean_host.to_ascii_lowercase();
+        let now = Instant::now();
+        if let Ok(cache) = public_dns_cache().lock()
+            && let Some(&ts) = cache.get(&cache_key)
+            && now.saturating_duration_since(ts) < DNS_CACHE_TTL
+        {
+            return Ok(());
+        }
+
         let port = parsed.port_or_known_default().unwrap_or(80);
-        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
-            for addr in addrs {
-                if Self::is_private_ip(addr.ip()) {
-                    return true;
+        let mut last_dns_err = String::new();
+        let mut resolved_addrs: Option<Vec<std::net::SocketAddr>> = None;
+        for attempt in 0..2u8 {
+            match tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::net::lookup_host((clean_host, port)),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => {
+                    resolved_addrs = Some(addrs.collect());
+                    break;
+                }
+                Ok(Err(e)) => {
+                    last_dns_err = e.to_string();
+                }
+                Err(_) => {
+                    last_dns_err = "DNS timeout".to_string();
                 }
             }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
         }
-        false
+
+        let Some(addrs) = resolved_addrs else {
+            tracing::warn!("DNS lookup failed for host={clean_host}: {last_dns_err}");
+            return Err(format!("DNS lookup failed: {last_dns_err}"));
+        };
+        if addrs.is_empty() {
+            tracing::warn!("DNS lookup returned no addresses for host={clean_host}");
+            return Err("DNS lookup returned no addresses".to_string());
+        }
+        for addr in &addrs {
+            if Self::is_private_ip(addr.ip()) {
+                tracing::warn!(
+                    "SSRF check blocked host={clean_host} resolved to private ip={}",
+                    addr.ip()
+                );
+                return Err("Blocked private/local URL".to_string());
+            }
+        }
+        if let Ok(mut cache) = public_dns_cache().lock() {
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                cache.retain(|_, ts| now.saturating_duration_since(*ts) < DNS_CACHE_TTL);
+                if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(cache_key, now);
+        }
+        Ok(())
+    }
+
+    /// Checks static host rules AND DNS resolution (fail-closed) to block SSRF to loopback,
+    /// link-local metadata (169.254.169.254), and RFC1918/ULA private ranges.
+    pub async fn is_private_url_or_dns(raw_url: &str) -> bool {
+        Self::check_public_url(raw_url).await.is_err()
     }
 
     pub fn is_candidate_url(&self, raw_url: &str, force: bool) -> bool {
@@ -381,10 +480,7 @@ impl EdgeProxyManager {
         }
         let n = enabled.len();
         let start = start_hint.unwrap_or_else(|| {
-            let mut rr = self.rr_counter.lock().unwrap_or_else(|e| e.into_inner());
-            let idx = *rr % n;
-            *rr = rr.wrapping_add(1);
-            idx
+            self.rr_counter.fetch_add(1, Ordering::Relaxed)
         }) % n;
         let now = now_unix();
         let prefer_non_workers = cfg.mode == "non_workers_first"
@@ -503,7 +599,7 @@ impl EdgeProxyManager {
         let mut futs = Vec::new();
         for gw in cfg.gateways {
             let c = client.clone();
-            let cd = self.cooldowns.clone();
+            let cd = Arc::clone(&self.cooldowns);
             futs.push(async move {
                 let health_url = format!("{}/health", gw.url.trim_end_matches('/'));
                 let t0 = Instant::now();
@@ -591,6 +687,7 @@ pub fn url_encode(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

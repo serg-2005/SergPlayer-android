@@ -37,12 +37,12 @@ pub fn ingest_xmltv_file(db: &Database, path: &Path) -> Result<(usize, usize), S
     let now = now_unix();
     let window = Some((now - EPG_LOOKBACK_SEC, now + EPG_LOOKAHEAD_SEC));
     let mut magic = [0u8; 2];
-    {
+    let magic_len = {
         let mut f = File::open(path).map_err(|e| format!("open epg tmp: {e}"))?;
-        let _ = f.read(&mut magic);
-    }
+        f.read(&mut magic).map_err(|e| format!("read epg magic: {e}"))?
+    };
     let f = File::open(path).map_err(|e| format!("open epg tmp: {e}"))?;
-    let is_gzip = magic[0] == 0x1f && magic[1] == 0x8b;
+    let is_gzip = matches!(magic.get(..magic_len), Some([0x1f, 0x8b]));
     if is_gzip {
         let dec = GzDecoder::new(BufReader::with_capacity(64 * 1024, f))
             .take(MAX_XMLTV_UNCOMPRESSED_BYTES);
@@ -258,6 +258,11 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit test assertions"
+)]
 mod tests {
     use super::*;
 

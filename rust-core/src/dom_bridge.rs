@@ -19,10 +19,10 @@ pub struct DomStore {
 impl DomStore {
     pub fn parse_html(&mut self, html: &str) -> u64 {
         // Evict oldest doc only (FIFO) instead of wiping all active docs mid-scrape.
-        if self.docs.len() >= 48 {
-            if let Some(&oldest) = self.docs.keys().min() {
-                self.free_doc(oldest);
-            }
+        if self.docs.len() >= 48
+            && let Some(&oldest) = self.docs.keys().min()
+        {
+            self.free_doc(oldest);
         }
         self.next_id += 1;
         let id = self.next_id;
@@ -195,24 +195,57 @@ impl DomStore {
         out
     }
 
-    fn collect_text_mutated(&self, doc_id: u64, root: ElementRef, el: ElementRef, out: &mut String) {
-        let path = element_path(root, el);
-        if self.is_path_removed(doc_id, &path) {
-            return;
+    fn collect_text_mutated(
+        &self,
+        doc_id: u64,
+        root: ElementRef<'_>,
+        el: ElementRef<'_>,
+        out: &mut String,
+    ) {
+        const MAX_DOM_DEPTH: usize = 128;
+        enum Frame<'a> {
+            Text(&'a str),
+            Elem(ElementRef<'a>, String, usize),
         }
-        if let Some(repl) = self.replaced.get(&doc_id).and_then(|m| m.get(&path)) {
-            out.push_str(repl);
-            return;
-        }
-        for child in el.children() {
-            match child.value() {
-                scraper::Node::Text(t) => out.push_str(&t.text),
-                scraper::Node::Element(_) => {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        self.collect_text_mutated(doc_id, root, child_el, out);
+
+        let start_path = element_path(root, el);
+        let mut stack: Vec<Frame<'_>> = Vec::with_capacity(64);
+        stack.push(Frame::Elem(el, start_path, 0));
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Text(t) => out.push_str(t),
+                Frame::Elem(cur_el, path, depth) => {
+                    if depth > MAX_DOM_DEPTH || self.is_path_removed(doc_id, &path) {
+                        continue;
+                    }
+                    if let Some(repl) = self.replaced.get(&doc_id).and_then(|m| m.get(&path)) {
+                        out.push_str(repl);
+                        continue;
+                    }
+                    let mut child_frames: Vec<Frame<'_>> = Vec::new();
+                    let mut elem_idx = 0usize;
+                    for child in cur_el.children() {
+                        match child.value() {
+                            scraper::Node::Text(t) => child_frames.push(Frame::Text(&t.text)),
+                            scraper::Node::Element(_) => {
+                                if let Some(child_el) = ElementRef::wrap(child) {
+                                    let child_path = if path.is_empty() {
+                                        elem_idx.to_string()
+                                    } else {
+                                        format!("{path}.{elem_idx}")
+                                    };
+                                    child_frames.push(Frame::Elem(child_el, child_path, depth + 1));
+                                }
+                                elem_idx += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for f in child_frames.into_iter().rev() {
+                        stack.push(f);
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -266,7 +299,7 @@ impl DomStore {
 }
 
 /// Computes a deterministic element-child index path from `root` to `target`.
-fn element_path(root: ElementRef, target: ElementRef) -> String {
+fn element_path(root: ElementRef<'_>, target: ElementRef<'_>) -> String {
     if root.id() == target.id() {
         return "root".to_string();
     }

@@ -21,17 +21,20 @@ fn panic_payload_msg(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+// SAFETY: Exported JNI entrypoint matching `com.sergplayer.lite.CoreBridge.nativeInit`;
+// all Rust work and JNI conversions execute inside `catch_unwind` so no panic crosses FFI.
+#[expect(unsafe_code, reason = "JNI FFI export")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeInit(
-    mut env: JNIEnv,
-    _class: JClass,
-    data_dir: JString,
-    cache_dir: JString,
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    data_dir: JString<'_>,
+    cache_dir: JString<'_>,
     total_ram_mb: jlong,
     is_low_ram: jboolean,
 ) -> jboolean {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let _ = android_logger::init_once(
+        android_logger::init_once(
             android_logger::Config::default()
                 .with_max_level(log::LevelFilter::Warn)
                 .with_tag("sergcore"),
@@ -41,13 +44,14 @@ pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeInit(
         }
         let data: String = env
             .get_string(&data_dir)
-            .map(|s| s.into())
+            .map(Into::into)
             .unwrap_or_default();
         let cache: String = env
             .get_string(&cache_dir)
-            .map(|s| s.into())
+            .map(Into::into)
             .unwrap_or_default();
-        match AppCore::init(&data, &cache, total_ram_mb.max(512) as u64, is_low_ram != 0) {
+        let ram_mb = u64::try_from(total_ram_mb).unwrap_or(512).max(512);
+        match AppCore::init(&data, &cache, ram_mb, is_low_ram != 0) {
             Ok(c) => {
                 let _ = CORE.set(c);
                 1
@@ -67,81 +71,110 @@ pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeInit(
     }
 }
 
+// SAFETY: Exported JNI entrypoint matching `com.sergplayer.lite.CoreBridge.nativeCall`;
+// all JNI and Rust calls are contained within `catch_unwind`.
+#[expect(unsafe_code, reason = "JNI FFI export")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeCall(
-    mut env: JNIEnv,
-    _class: JClass,
-    method: JString,
-    payload_json: JString,
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    method: JString<'_>,
+    payload_json: JString<'_>,
 ) -> jni::sys::jstring {
-    let m: String = env
-        .get_string(&method)
-        .map(|s| s.into())
-        .unwrap_or_default();
-    let p: String = env
-        .get_string(&payload_json)
-        .map(|s| s.into())
-        .unwrap_or_else(|_| "{}".into());
+    match catch_unwind(AssertUnwindSafe(|| {
+        let m: String = env
+            .get_string(&method)
+            .map(Into::into)
+            .unwrap_or_default();
+        let p: String = env
+            .get_string(&payload_json)
+            .map(Into::into)
+            .unwrap_or_else(|_| "{}".into());
 
-    let out = match catch_unwind(AssertUnwindSafe(|| match core() {
-        Some(c) => c.call(&m, &p),
-        None => "{\"ok\":false,\"error\":\"Core not initialized\"}".to_string(),
+        let out = match catch_unwind(AssertUnwindSafe(|| match core() {
+            Some(c) => c.call(&m, &p),
+            None => "{\"ok\":false,\"error\":\"Core not initialized\"}".to_string(),
+        })) {
+            Ok(s) => s,
+            Err(payload) => {
+                let msg = panic_payload_msg(payload);
+                log::error!("nativeCall({m}) panicked: {msg}");
+                "{\"ok\":false,\"error\":\"Internal native error\"}".to_string()
+            }
+        };
+        env.new_string(out)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
     })) {
-        Ok(s) => s,
+        Ok(ptr) => ptr,
         Err(payload) => {
-            let msg = panic_payload_msg(payload);
-            log::error!("nativeCall({m}) panicked: {msg}");
-            serde_json::json!({ "ok": false, "error": format!("Internal error: {msg}") }).to_string()
+            log::error!("nativeCall JNI wrapper panicked: {}", panic_payload_msg(payload));
+            std::ptr::null_mut()
         }
-    };
-    env.new_string(out)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    }
 }
 
+// SAFETY: Exported JNI entrypoint matching `com.sergplayer.lite.CoreBridge.nativeFetchImageBytes`;
+// all JNI and Rust calls are contained within `catch_unwind`.
+#[expect(unsafe_code, reason = "JNI FFI export")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeFetchImageBytes<'a>(
     mut env: JNIEnv<'a>,
     _class: JClass<'a>,
     url: JString<'a>,
 ) -> jni::sys::jbyteArray {
-    let u: String = env.get_string(&url).map(|s| s.into()).unwrap_or_default();
-    let Some(c) = core() else {
-        return std::ptr::null_mut();
-    };
-    let fetched = catch_unwind(AssertUnwindSafe(|| {
-        c.rt.block_on(c.net.fetch_image_cached(&u))
-    }));
-    match fetched {
-        Ok(Ok(bytes)) => {
-            let arr: Result<JByteArray, _> = env.byte_array_from_slice(&bytes);
-            arr.map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+    match catch_unwind(AssertUnwindSafe(|| {
+        let u: String = env.get_string(&url).map(Into::into).unwrap_or_default();
+        let Some(c) = core() else {
+            return std::ptr::null_mut();
+        };
+        match c.rt.block_on(c.net.fetch_image_cached(&u)) {
+            Ok(bytes) => {
+                let arr: Result<JByteArray<'_>, _> = env.byte_array_from_slice(&bytes);
+                arr.map(JByteArray::into_raw).unwrap_or(std::ptr::null_mut())
+            }
+            Err(_) => std::ptr::null_mut(),
         }
-        _ => std::ptr::null_mut(),
+    })) {
+        Ok(ptr) => ptr,
+        Err(payload) => {
+            log::error!("nativeFetchImageBytes panicked: {}", panic_payload_msg(payload));
+            std::ptr::null_mut()
+        }
     }
 }
 
+// SAFETY: Exported JNI entrypoint matching `com.sergplayer.lite.CoreBridge.nativeTrimMemory`;
+// panics are caught and logged before returning to JVM.
+#[expect(unsafe_code, reason = "JNI FFI export")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeTrimMemory(
-    _env: JNIEnv,
-    _class: JClass,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
     level: jint,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         if let Some(c) = core() {
             c.trim_memory(level);
         }
-    }));
+    })) {
+        log::error!("nativeTrimMemory panicked: {}", panic_payload_msg(payload));
+    }
 }
 
+// SAFETY: Exported JNI entrypoint matching `com.sergplayer.lite.CoreBridge.nativeShutdown`;
+// panics are caught and logged before returning to JVM.
+#[expect(unsafe_code, reason = "JNI FFI export")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sergplayer_lite_CoreBridge_nativeShutdown(
-    _env: JNIEnv,
-    _class: JClass,
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         if let Some(c) = core() {
             c.shutdown();
         }
-    }));
+    })) {
+        log::error!("nativeShutdown panicked: {}", panic_payload_msg(payload));
+    }
 }

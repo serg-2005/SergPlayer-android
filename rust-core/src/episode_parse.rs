@@ -40,13 +40,14 @@ pub fn parse_episode_info(raw: &str) -> Option<EpisodeInfo> {
                     while j < bytes.len() && bytes[j].is_ascii_digit() {
                         j += 1;
                     }
-                    if j > e_start && j - e_start <= 4 {
-                        if let Ok(ep) = lower[e_start..j].parse::<i32>() {
-                            return Some(EpisodeInfo {
-                                season: Some(season),
-                                episode: ep,
-                            });
-                        }
+                    if j > e_start
+                        && j - e_start <= 4
+                        && let Ok(ep) = lower[e_start..j].parse::<i32>()
+                    {
+                        return Some(EpisodeInfo {
+                            season: Some(season),
+                            episode: ep,
+                        });
                     }
                 }
             }
@@ -64,21 +65,22 @@ pub fn parse_episode_info(raw: &str) -> Option<EpisodeInfo> {
             while e_end < bytes.len() && bytes[e_end].is_ascii_digit() {
                 e_end += 1;
             }
-            if i - s_start <= 2 && e_end > i + 1 && e_end - (i + 1) <= 4 {
-                if s_start == 0 || !bytes[s_start - 1].is_ascii_alphanumeric() {
-                    if let (Ok(season), Ok(ep)) = (
-                        lower[s_start..i].parse::<i32>(),
-                        lower[i + 1..e_end].parse::<i32>(),
-                    ) {
-                        // Exclude resolutions like 1920x1080 or 720x480
-                        if season <= 50 && ep <= 2000 {
-                            return Some(EpisodeInfo {
-                                season: Some(season),
-                                episode: ep,
-                            });
-                        }
-                    }
-                }
+            if i - s_start <= 2
+                && e_end > i + 1
+                && e_end - (i + 1) <= 4
+                && (s_start == 0 || !bytes[s_start - 1].is_ascii_alphanumeric())
+                && let (Ok(season), Ok(ep)) = (
+                    lower[s_start..i].parse::<i32>(),
+                    lower[i + 1..e_end].parse::<i32>(),
+                )
+                // Exclude resolutions like 1920x1080 or 720x480
+                && season <= 50
+                && ep <= 2000
+            {
+                return Some(EpisodeInfo {
+                    season: Some(season),
+                    episode: ep,
+                });
             }
         }
     }
@@ -104,12 +106,15 @@ pub fn parse_episode_info(raw: &str) -> Option<EpisodeInfo> {
         }
         if end > 0 && end <= 4 {
             let rest = &trimmed_num[end..];
-            if rest.is_empty() || rest.starts_with('.') || rest.starts_with(' ') || rest.starts_with('-') || rest.starts_with('_') {
-                if let Ok(num) = trimmed_num[..end].parse::<i32>() {
-                    if (1..=1900).contains(&num) {
-                        return Some(EpisodeInfo { season, episode: num });
-                    }
-                }
+            if (rest.is_empty()
+                || rest.starts_with('.')
+                || rest.starts_with(' ')
+                || rest.starts_with('-')
+                || rest.starts_with('_'))
+                && let Ok(num) = trimmed_num[..end].parse::<i32>()
+                && (1..=1900).contains(&num)
+            {
+                return Some(EpisodeInfo { season, episode: num });
             }
         }
     }
@@ -189,13 +194,14 @@ pub fn resolve_next_auto_index(items: &[MediaItem], current_idx: usize) -> Optio
     let parsed: Vec<Option<EpisodeInfo>> = items
         .iter()
         .map(|it| {
-            if let Some(n) = it.number {
-                if n > 0 {
-                    return Some(EpisodeInfo {
-                        season: None,
-                        episode: n as i32,
-                    });
-                }
+            if let Some(n) = it.number
+                && let Ok(ep) = i32::try_from(n)
+                && ep > 0
+            {
+                return Some(EpisodeInfo {
+                    season: None,
+                    episode: ep,
+                });
             }
             parse_episode_info(&it.name)
         })
@@ -221,15 +227,15 @@ pub fn resolve_next_auto_index(items: &[MediaItem], current_idx: usize) -> Optio
                         _ => {}
                     }
                 }
-            } else if let (Some(cs), Some(ns)) = (cur.season, info.season) {
-                if ns > cs {
-                    match best_next_season {
-                        None => best_next_season = Some((ns, info.episode, idx)),
-                        Some((bs, be, _)) if (ns, info.episode) < (bs, be) => {
-                            best_next_season = Some((ns, info.episode, idx));
-                        }
-                        _ => {}
+            } else if let (Some(cs), Some(ns)) = (cur.season, info.season)
+                && ns > cs
+            {
+                match best_next_season {
+                    None => best_next_season = Some((ns, info.episode, idx)),
+                    Some((bs, be, _)) if (ns, info.episode) < (bs, be) => {
+                        best_next_season = Some((ns, info.episode, idx));
                     }
+                    _ => {}
                 }
             }
         }

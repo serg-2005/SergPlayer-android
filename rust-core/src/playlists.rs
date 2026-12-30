@@ -79,15 +79,18 @@ pub fn parse_m3u(text: &str, source_url: &str, udpxy_url: &str) -> PageResult {
             continue;
         }
         if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
-            let lower = opt.to_lowercase();
-            if lower.starts_with("http-user-agent=") {
-                pending_headers.insert("User-Agent".to_string(), opt[16..].trim().to_string());
-            } else if lower.starts_with("http-useragent=") {
-                pending_headers.insert("User-Agent".to_string(), opt[15..].trim().to_string());
-            } else if lower.starts_with("http-referrer=") {
-                pending_headers.insert("Referer".to_string(), opt[14..].trim().to_string());
-            } else if lower.starts_with("http-referer=") {
-                pending_headers.insert("Referer".to_string(), opt[13..].trim().to_string());
+            if let Some((k, v)) = opt.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("http-user-agent")
+                    || key.eq_ignore_ascii_case("http-useragent")
+                {
+                    pending_headers.insert("User-Agent".to_string(), val.to_string());
+                } else if key.eq_ignore_ascii_case("http-referrer")
+                    || key.eq_ignore_ascii_case("http-referer")
+                {
+                    pending_headers.insert("Referer".to_string(), val.to_string());
+                }
             }
             continue;
         }
@@ -761,6 +764,7 @@ fn simple_hash(s: &str) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "unit test assertions")]
 mod tests {
     use super::*;
 

@@ -683,20 +683,24 @@ impl Database {
         }
         // Also check cross-catalog match (e.g. favorited in Novinki, untoggled in Rutor)
         let mut matched_key: Option<String> = None;
-        if !nk.is_empty() || !onk.is_empty() {
-            if let Ok(mut stmt) = conn.prepare("SELECT key, item_json FROM favorites") {
-                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                    for (ek, raw) in rows.flatten() {
-                        if let Ok(existing) = serde_json::from_str::<MediaItem>(&raw) {
-                            let enk = favorite_name_key(&existing.name);
-                            let eonk = existing.orig_title.as_deref().map(favorite_name_key).unwrap_or_default();
-                            if (!nk.is_empty() && (enk == nk || eonk == nk))
-                                || (!onk.is_empty() && (enk == onk || eonk == onk))
-                            {
-                                matched_key = Some(ek);
-                                break;
-                            }
-                        }
+        if (!nk.is_empty() || !onk.is_empty())
+            && let Ok(mut stmt) = conn.prepare("SELECT key, item_json FROM favorites")
+            && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (ek, raw) in rows.flatten() {
+                if let Ok(existing) = serde_json::from_str::<MediaItem>(&raw) {
+                    let enk = favorite_name_key(&existing.name);
+                    let eonk = existing
+                        .orig_title
+                        .as_deref()
+                        .map(favorite_name_key)
+                        .unwrap_or_default();
+                    if (!nk.is_empty() && (enk == nk || eonk == nk))
+                        || (!onk.is_empty() && (enk == onk || eonk == onk))
+                    {
+                        matched_key = Some(ek);
+                        break;
                     }
                 }
             }
@@ -816,6 +820,10 @@ impl Database {
 
     // ─── Series Progress ────────────────────────────────────────────
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SQLite upsert mirrors JSON-RPC series.saveProgress payload fields"
+    )]
     pub fn save_series_progress(
         &self,
         series_key: &str,
@@ -1037,6 +1045,7 @@ impl Database {
         let Ok(conn) = self.conn.lock() else {
             return out;
         };
+        let mut direct_ids: HashSet<String> = HashSet::new();
         let mut exact_map: HashMap<String, String> = HashMap::new();
         let mut stripped_map: HashMap<String, String> = HashMap::new();
         let mut icon_map: HashMap<String, String> = HashMap::new();
@@ -1050,6 +1059,7 @@ impl Database {
             })
         {
             for (cid, dname, icon) in rows.flatten() {
+                direct_ids.insert(cid.clone());
                 if !icon.is_empty() {
                     icon_map.entry(cid.clone()).or_insert(icon);
                 }
@@ -1081,15 +1091,8 @@ impl Database {
         for (key, tvg_id, name) in channels {
             let mut cid: Option<String> = None;
             if !tvg_id.is_empty() {
-                if icon_map.contains_key(tvg_id) || exact_map.contains_key(&norm_epg_exact(tvg_id)) {
-                    cid = conn
-                        .query_row(
-                            "SELECT channel_id FROM epg_channels WHERE channel_id = ?1 LIMIT 1",
-                            params![tvg_id],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()
-                        .unwrap_or(None);
+                if direct_ids.contains(tvg_id) {
+                    cid = Some(tvg_id.to_string());
                 }
                 if cid.is_none() {
                     let ex_id = norm_epg_exact(tvg_id);
@@ -1260,10 +1263,7 @@ impl FavoriteMatcher {
             return true;
         }
         let onk = favorite_name_key(orig_title);
-        if !onk.is_empty() && self.name_keys.contains(&onk) {
-            return true;
-        }
-        false
+        !onk.is_empty() && self.name_keys.contains(&onk)
     }
 }
 

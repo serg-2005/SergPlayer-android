@@ -1,7 +1,8 @@
 [package]
 name = "sergcore"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
+rust-version = "1.91"
 license = "Apache-2.0"
 
 [lib]
@@ -21,7 +22,7 @@ seedpipe-types = { path = "../third_party/seedpipe/crates/types" }
 seedpipe-wire = { path = "../third_party/seedpipe/crates/wire" }
 
 # Async runtime & HTTP (aligned with seedpipe workspace versions)
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio = { version = "1.54.1", features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
 hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
@@ -70,6 +71,23 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
+
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+clone_on_ref_ptr = "deny"
 
 [patch.crates-io]
 librqbit-bencode = { path = "../third_party/seedpipe/vendor/librqbit-bencode" }

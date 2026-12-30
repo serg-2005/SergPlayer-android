@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use url::Url;
@@ -308,9 +308,8 @@ pub struct JsEngine {
     net: NetClient,
     edge: EdgeProxyManager,
     rt_handle: tokio::runtime::Handle,
-    // Increment to invalidate running JS VM when user installs/removes parsers or settings change.
-    epoch: Arc<Mutex<u64>>,
-    active_flag: Arc<Mutex<bool>>,
+    active_flag: Arc<AtomicBool>,
+    init_lock: Arc<Mutex<()>>,
     tx: Arc<Mutex<Option<std::sync::mpsc::Sender<JsCommand>>>>,
 }
 
@@ -334,8 +333,8 @@ impl JsEngine {
             net,
             edge,
             rt_handle,
-            epoch: Arc::new(Mutex::new(0)),
-            active_flag: Arc::new(Mutex::new(false)),
+            active_flag: Arc::new(AtomicBool::new(false)),
+            init_lock: Arc::new(Mutex::new(())),
             tx: Arc::new(Mutex::new(None)),
         }
     }
@@ -347,23 +346,26 @@ impl JsEngine {
         {
             let _ = sender.send(JsCommand::Shutdown);
         }
-        if let Ok(mut f) = self.active_flag.lock() {
-            *f = false;
-        }
+        self.active_flag.store(false, Ordering::Release);
     }
 
     pub fn invalidate(&self) {
-        if let Ok(mut e) = self.epoch.lock() {
-            *e += 1;
-        }
         self.trim();
     }
 
     pub fn is_active(&self) -> bool {
-        self.active_flag.lock().map(|v| *v).unwrap_or(false)
+        self.active_flag.load(Ordering::Acquire)
     }
 
     fn ensure_started(&self) -> Result<std::sync::mpsc::Sender<JsCommand>, String> {
+        {
+            let guard = self.tx.lock().map_err(|e| e.to_string())?;
+            if let Some(sender) = guard.as_ref() {
+                return Ok(sender.clone());
+            }
+        }
+        // Serialize VM creation so concurrent calls never boot duplicate 48 MiB QuickJS runtimes
+        let _init_guard = self.init_lock.lock().map_err(|e| e.to_string())?;
         {
             let guard = self.tx.lock().map_err(|e| e.to_string())?;
             if let Some(sender) = guard.as_ref() {
@@ -378,7 +380,7 @@ impl JsEngine {
         let net = self.net.clone();
         let edge = self.edge.clone();
         let rt_handle = self.rt_handle.clone();
-        let active_flag = self.active_flag.clone();
+        let active_flag = Arc::clone(&self.active_flag);
 
         std::thread::Builder::new()
             .name("serg-qjs".into())
@@ -400,7 +402,7 @@ impl JsEngine {
                 // Interrupt handler stops infinite JS loops in untrusted parsers cleanly
                 let vm_boot = Instant::now();
                 let deadline_ms = Arc::new(AtomicU64::new(0));
-                let deadline_check = deadline_ms.clone();
+                let deadline_check = Arc::clone(&deadline_ms);
                 rt.set_interrupt_handler(Some(Box::new(move || {
                     let dl = deadline_check.load(Ordering::Relaxed);
                     dl != 0 && (vm_boot.elapsed().as_millis() as u64) >= dl
@@ -418,7 +420,7 @@ impl JsEngine {
                 deadline_ms.store(vm_boot.elapsed().as_millis() as u64 + 15_000, Ordering::Relaxed);
                 let pending_mod: Rc<RefCell<Option<(String, String)>>> = Rc::new(RefCell::new(None));
                 let setup_res = ctx.with(|ctx| -> Result<(), String> {
-                    install_native_hooks(&ctx, dom.clone(), db.clone(), net.clone(), edge.clone(), rt_handle.clone(), pending_mod.clone())?;
+                    install_native_hooks(&ctx, Rc::clone(&dom), db.clone(), net.clone(), edge.clone(), rt_handle.clone(), Rc::clone(&pending_mod))?;
                     ctx.eval::<(), _>(JS_WEB_POLYFILLS)
                         .map_err(|e| format!("polyfills: {e}"))?;
                     ctx.eval::<(), _>(JS_HOST_BOOTSTRAP)
@@ -450,9 +452,7 @@ impl JsEngine {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
-                if let Ok(mut f) = active_flag.lock() {
-                    *f = true;
-                }
+                active_flag.store(true, Ordering::Release);
                 let _ = init_tx.send(Ok(()));
 
                 while let Ok(cmd) = cmd_rx.recv() {
@@ -523,9 +523,7 @@ impl JsEngine {
                         }
                     }
                 }
-                if let Ok(mut f) = active_flag.lock() {
-                    *f = false;
-                }
+                active_flag.store(false, Ordering::Release);
             })
             .map_err(|e| format!("spawn qjs thread: {e}"))?;
 
@@ -606,12 +604,16 @@ impl JsEngine {
             None => "null".into(),
         };
         let mut res = self.call_async_json(&format!("globalThis.__spLoadItemInfo({arg}, {pid_arg})"))?;
-        if let Some(obj) = res.as_object_mut() {
-            if !obj.contains_key("logo") || obj.get("logo").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
-                if let Some(p) = obj.get("poster").and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty()) {
-                    obj.insert("logo".into(), json!(p));
-                }
-            }
+        if let Some(obj) = res.as_object_mut()
+            && (!obj.contains_key("logo")
+                || obj.get("logo").and_then(|v| v.as_str()).unwrap_or("").is_empty())
+            && let Some(p) = obj
+                .get("poster")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+        {
+            obj.insert("logo".into(), json!(p));
         }
         Ok(res)
     }
@@ -962,7 +964,7 @@ fn install_native_hooks(
     .map_err(|e| e.to_string())?;
 
     // DOMParser hooks
-    let d1 = dom.clone();
+    let d1 = Rc::clone(&dom);
     g.set(
         "__spDomParse",
         Function::new(ctx.clone(), move |html: String| -> u64 {
@@ -972,7 +974,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d2 = dom.clone();
+    let d2 = Rc::clone(&dom);
     g.set(
         "__spDomQuery",
         Function::new(
@@ -985,7 +987,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d3 = dom.clone();
+    let d3 = Rc::clone(&dom);
     g.set(
         "__spDomInfo",
         Function::new(ctx.clone(), move |doc_id: u64, path: String| -> String {
@@ -995,7 +997,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d4 = dom.clone();
+    let d4 = Rc::clone(&dom);
     g.set(
         "__spDomText",
         Function::new(ctx.clone(), move |doc_id: u64, path: String| -> String {
@@ -1005,7 +1007,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d5 = dom.clone();
+    let d5 = Rc::clone(&dom);
     g.set(
         "__spDomInnerHtml",
         Function::new(ctx.clone(), move |doc_id: u64, path: String| -> String {
@@ -1015,7 +1017,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d6 = dom.clone();
+    let d6 = Rc::clone(&dom);
     g.set(
         "__spDomAttr",
         Function::new(
@@ -1028,7 +1030,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d7 = dom.clone();
+    let d7 = Rc::clone(&dom);
     g.set(
         "__spDomMatches",
         Function::new(
@@ -1041,7 +1043,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d8 = dom.clone();
+    let d8 = Rc::clone(&dom);
     g.set(
         "__spDomClosest",
         Function::new(
@@ -1054,7 +1056,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d9 = dom.clone();
+    let d9 = Rc::clone(&dom);
     g.set(
         "__spDomRemove",
         Function::new(ctx.clone(), move |doc_id: u64, path: String| {
@@ -1064,7 +1066,7 @@ fn install_native_hooks(
     )
     .map_err(|e| e.to_string())?;
 
-    let d10 = dom.clone();
+    let d10 = Rc::clone(&dom);
     g.set(
         "__spDomReplaceWith",
         Function::new(ctx.clone(), move |doc_id: u64, path: String, text: String| {
@@ -1329,7 +1331,8 @@ fn install_native_hooks(
         Function::new(
             ctx.clone(),
             move |mod_id: String, key: String, val_json: String| -> bool {
-                let v: Value = serde_json::from_str(&val_json).unwrap_or(Value::String(val_json.clone()));
+                let parsed = serde_json::from_str(&val_json);
+                let v: Value = parsed.unwrap_or(Value::String(val_json));
                 db_ks.set_module_kv(&mod_id, &key, &v).is_ok()
             },
         )
@@ -1522,7 +1525,7 @@ fn is_allowed_user_lan_target(db: &Database, caller_mod: &str, raw_url: &str) ->
                 if let Some(val) = db.get_module_setting("sp.searcher.jacred", key)
                     && let Some(s) = val.as_str()
                 {
-                    for part in s.split(|c| c == ',' || c == '\n' || c == ';') {
+                    for part in s.split([',', '\n', ';']) {
                         let p = part.trim();
                         if !p.is_empty() {
                             configured.push(p.to_string());
