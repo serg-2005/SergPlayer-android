@@ -308,4 +308,24 @@ class SkipSegmentsEngineTest {
         assertEquals(6, SkipSegmentsEngine.resolveOpeningCountdownSec(6, season = 2, episode = 1, seasonPremiere3xEnabled = false))
         assertEquals(6, SkipSegmentsEngine.resolveOpeningCountdownSec(6, season = 2, episode = 2, seasonPremiere3xEnabled = true))
     }
+
+    @Test
+    fun bilingualTitleSplitsLatinFirstAndRussianChaptersClassifyByPosition() {
+        val (cands, yr) = SkipSegmentsEngine.extractTitleCandidatesForImdb(
+            "Плохая обезьяна / Bad Monkey [2 сезон: 1-4 серии из 10] (2026) WEB-DL 1080p",
+        )
+        assertEquals(listOf("Bad Monkey", "Плохая обезьяна"), cands)
+        assertEquals(2026, yr)
+
+        val chapters = listOf(
+            MkvChapterInfo(0.0, 52.0, "В предыдущих сериях"),
+            MkvChapterInfo(641.8, 702.4, "Титры"),
+            MkvChapterInfo(2663.0, 2731.0, "Титры"),
+        )
+        val segs = SkipSegmentsEngine.extractSkipSegmentsFromChapters(chapters, 2731.0)
+        assertEquals(3, segs.size)
+        assertEquals(0.0, segs.first { it.kind == SkipKind.RECAP }.startSec, 0.01)
+        assertEquals(641.8, segs.first { it.kind == SkipKind.INTRO }.startSec, 0.01)
+        assertEquals(2663.0, segs.first { it.kind == SkipKind.CREDITS }.startSec, 0.01)
+    }
 }

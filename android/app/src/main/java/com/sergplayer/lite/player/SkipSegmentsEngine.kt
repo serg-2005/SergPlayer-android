@@ -81,24 +81,29 @@ object SkipSegmentsEngine {
     )
 
     // Chapter classification regexes (checked in strict order: recap -> preview -> intro -> credits)
+    // NOTE: On JVM/Android Regex, `\w` and `\b` are ASCII-only — never use `\w` or `\b` with Cyrillic!
     private val RECAP_TITLE_RE = Regex(
-        """\b(?:recap|previously\s*on)\b|ранее\s*в\s*сериал|кратк\w*\s*содержан""",
+        """\b(?:recap|previously(?:\s*on)?)\b|ранее(?:\s*в\s*сериал|(?=$|[^а-яё]))|в\s*предыдущ[а-яё]*\s*сери|в\s*прошл[а-яё]*\s*сери|предыдущ[а-яё]*\s*сери|кратк[а-яё]*\s*(?:содержан|пересказ)|напоминан""",
         RegexOption.IGNORE_CASE,
     )
     private val PREVIEW_TITLE_RE = Regex(
-        """\b(?:preview|next\s*(?:on|episode)|teaser|previously)\b|превью|далее\s*в\s*сериал|в\s*следующ\w*\s*сери""",
+        """\b(?:preview|next\s*(?:on|episode)|teaser)\b|превью|далее\s*в\s*сериал|в\s*следующ[а-яё]*\s*сери""",
         RegexOption.IGNORE_CASE,
     )
     private val INTRO_TITLE_RE = Regex(
-        """\b(?:intro|opening|op|title\s*sequence|main\s*titles?|opening\s*credits|theme\s*song)\b|заставк|интро|опенинг|начальн\w*\s*титр|титр\w*\s*начал|вступлени""",
+        """\b(?:intro|opening|op|title\s*sequence|main\s*titles?|opening\s*(?:credits|titles?)|title\s*card|theme\s*song|show\s*intro)\b|заставк|интро|опенинг|начальн[а-яё]*\s*титр|титр[а-яё]*\s*начал|вступлени""",
         RegexOption.IGNORE_CASE,
     )
     private val CREDITS_TITLE_RE = Regex(
-        """\b(?:credits|outro|ending|ed|end\s*credits|closing)\b|финальн\w*\s*титр|конечн\w*\s*титр|титр\w*\s*конц|концовк|эндинг""",
+        """\b(?:credits|outro|ending|ed|end\s*(?:credits|titles?)|closing)\b|финальн[а-яё]*\s*титр|конечн[а-яё]*\s*титр|титр[а-яё]*\s*конц|концовк|эндинг|эпилог""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val GENERIC_TITLES_RE = Regex(
+        """^(?:titles?|титр[ы]?)$""",
         RegexOption.IGNORE_CASE,
     )
     private val MAIN_FEATURE_TITLE_RE = Regex(
-        """\b(?:episode|main\s*(?:feature|movie|show)|movie|film|part\s*1|act\s*1)\b|начал\w*\s*(?:фильм|сери)|серия|фильм""",
+        """\b(?:episode|main\s*(?:feature|movie|show)|movie|film|part\s*1|act\s*1)\b|начал[а-яё]*\s*(?:фильм|сери)|серия|фильм""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -119,23 +124,24 @@ object SkipSegmentsEngine {
 
     fun parseEpisodeFromTitle(title: String, queueLength: Int = 1): EpisodeNumber? {
         if (title.isBlank()) return null
-        S_E_RE.find(title)?.let { m ->
+        val lower = title.lowercase(Locale.ROOT)
+        S_E_RE.find(lower)?.let { m ->
             val s = m.groupValues[1].toIntOrNull() ?: return@let
             val e = m.groupValues[2].toIntOrNull() ?: return@let
             if (s > 0 && e > 0) return EpisodeNumber(s, e)
         }
-        X_SE_RE.find(title)?.let { m ->
+        X_SE_RE.find(lower)?.let { m ->
             val s = m.groupValues[1].toIntOrNull() ?: return@let
             val e = m.groupValues[2].toIntOrNull() ?: return@let
             if (s > 0 && e > 0) return EpisodeNumber(s, e)
         }
-        RU_SE_RE.find(title)?.let { m ->
+        RU_SE_RE.find(lower)?.let { m ->
             val s = m.groupValues[1].toIntOrNull() ?: return@let
             val e = m.groupValues[2].toIntOrNull() ?: return@let
             if (s > 0 && e > 0) return EpisodeNumber(s, e)
         }
         if (queueLength > 1) {
-            EP_ONLY_RE.find(title)?.let { m ->
+            EP_ONLY_RE.find(lower)?.let { m ->
                 val e = (m.groupValues[1].ifBlank { m.groupValues[2] }).toIntOrNull() ?: return@let
                 if (e > 0) return EpisodeNumber(1, e)
             }
@@ -154,10 +160,11 @@ object SkipSegmentsEngine {
             .replace(Regex("""[._]+"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        // Cut at earliest episode/noise/year marker (at index > 0)
+        // Cut at earliest episode/noise/year marker (at index > 0); match on lowercase so Cyrillic ignores case on JVM/Android.
+        val sLower = s.lowercase(Locale.ROOT)
         var cutIdx = s.length
         for (re in listOf(S_E_RE, X_SE_RE, RU_SE_RE, RELEASE_NOISE_RE)) {
-            val m = re.find(s)
+            val m = re.find(sLower)
             if (m != null && m.range.first > 0 && m.range.first < cutIdx) {
                 cutIdx = m.range.first
             }
@@ -170,9 +177,32 @@ object SkipSegmentsEngine {
             .replace(Regex("""[\s\-–—:|/]+$"""), "")
             .replace(Regex("""^[\s\-–—:|/]+"""), "")
             .trim()
-        // If title contains "RU / Orig", keep both intact or prefer right-hand if caller handles orig separately
+        // If title contains "RU / Orig", keep both intact here; `extractTitleCandidatesForImdb` splits parts cleanly.
         if (s.length < 2) return "" to year
         return s to year
+    }
+
+    /**
+     * Splits bilingual tracker titles like `"Плохая обезьяна / Bad Monkey"` into clean search candidates,
+     * preferring the Latin/original part first for IMDb Suggestion API accuracy.
+     */
+    fun extractTitleCandidatesForImdb(rawTitle: String): Pair<List<String>, Int?> {
+        val (clean, year) = cleanTitleForImdbSearch(rawTitle)
+        if (clean.length < 2) return emptyList<String>() to year
+        val parts = clean.split(Regex("""\s*/\s*"""))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+        if (parts.size <= 1) return listOf(clean) to year
+        val latinFirst = parts.sortedByDescending { p ->
+            val hasLatin = p.any { it in 'a'..'z' || it in 'A'..'Z' }
+            val hasCyrillic = p.any { it in 'а'..'я' || it in 'А'..'Я' || it == 'ё' || it == 'Ё' }
+            when {
+                hasLatin && !hasCyrillic -> 2
+                hasLatin -> 1
+                else -> 0
+            }
+        }
+        return latinFirst.distinct() to year
     }
 
     fun isValidSegment(seg: SkipSegment, durationSec: Double): Boolean {
@@ -221,13 +251,21 @@ object SkipSegmentsEngine {
         val byKind = LinkedHashMap<SkipKind, SkipSegment>()
 
         for (ch in chapters) {
-            val t = ch.title.trim()
+            val t = ch.title.trim().lowercase(Locale.ROOT)
             if (t.isEmpty()) continue
             val kind = when {
                 RECAP_TITLE_RE.containsMatchIn(t) -> SkipKind.RECAP
                 PREVIEW_TITLE_RE.containsMatchIn(t) -> SkipKind.PREVIEW
                 INTRO_TITLE_RE.containsMatchIn(t) -> SkipKind.INTRO
                 CREDITS_TITLE_RE.containsMatchIn(t) -> SkipKind.CREDITS
+                GENERIC_TITLES_RE.matches(t) -> {
+                    when {
+                        durationSec > 0.0 && ch.startSec > durationSec * 0.55 -> SkipKind.CREDITS
+                        durationSec > 0.0 && ch.startSec < durationSec * 0.45 -> SkipKind.INTRO
+                        ch.endSec != null && (ch.endSec - ch.startSec) in 5.0..300.0 -> SkipKind.INTRO
+                        else -> SkipKind.CREDITS
+                    }
+                }
                 else -> null
             } ?: continue
             val seg = SkipSegment(kind = kind, startSec = ch.startSec, endSec = ch.endSec, source = "mkv")
@@ -240,7 +278,7 @@ object SkipSegmentsEngine {
         if (!byKind.containsKey(SkipKind.INTRO) && chapters.size >= 2) {
             val c0 = chapters[0]
             val c1 = chapters[1]
-            if (c0.startSec <= 5.0 && c1.startSec in 15.0..180.0 && MAIN_FEATURE_TITLE_RE.containsMatchIn(c1.title)) {
+            if (c0.startSec <= 5.0 && c1.startSec in 15.0..180.0 && MAIN_FEATURE_TITLE_RE.containsMatchIn(c1.title.lowercase(Locale.ROOT))) {
                 val seg = SkipSegment(SkipKind.INTRO, 0.0, c1.startSec, source = "mkv")
                 if (isValidSegment(seg, durationSec)) {
                     byKind[SkipKind.INTRO] = seg
@@ -786,24 +824,29 @@ object SkipSegmentsEngine {
         yearHint: Int? = null,
         isSeries: Boolean = false,
     ): String? = withContext(Dispatchers.IO) {
-        val (clean, parsedYear) = cleanTitleForImdbSearch(rawTitle)
-        if (clean.length < 2) return@withContext null
+        val (candidates, parsedYear) = extractTitleCandidatesForImdb(rawTitle)
+        if (candidates.isEmpty()) return@withContext null
         val wantedYear = yearHint ?: parsedYear
-        val cacheKey = "${normalizeTitleMatch(clean)}:${wantedYear ?: 0}:${if (isSeries) "s" else "m"}"
-        synchronized(imdbCache) {
-            if (imdbCache.containsKey(cacheKey)) {
-                return@withContext imdbCache[cacheKey]?.ifBlank { null }
+        for (clean in candidates) {
+            val cacheKey = "${normalizeTitleMatch(clean)}:${wantedYear ?: 0}:${if (isSeries) "s" else "m"}"
+            val cached = synchronized(imdbCache) {
+                if (imdbCache.containsKey(cacheKey)) imdbCache[cacheKey] else null
             }
-        }
+            if (cached != null) {
+                if (cached.isNotBlank()) return@withContext cached
+                continue
+            }
 
-        val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
-        val url = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
-        val body = fetchJsonText(httpClient, url)
-        val found = if (body != null) parseImdbSuggestionJson(body, clean, wantedYear, isSeries) else null
-        synchronized(imdbCache) {
-            imdbCache[cacheKey] = found.orEmpty()
+            val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
+            val url = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
+            val body = fetchJsonText(httpClient, url)
+            val found = if (body != null) parseImdbSuggestionJson(body, clean, wantedYear, isSeries) else null
+            synchronized(imdbCache) {
+                imdbCache[cacheKey] = found.orEmpty()
+            }
+            if (found != null) return@withContext found
         }
-        found
+        null
     }
 
     suspend fun resolveMalId(

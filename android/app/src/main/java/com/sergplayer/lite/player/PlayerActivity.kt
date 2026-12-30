@@ -272,6 +272,7 @@ class PlayerActivity : Activity() {
     private var skipLastTickRealMs: Long = 0L
     private val handledOrDismissedSkipKeys = mutableMapOf<String, Double>()
     private var nextEpisodeDismissed: Boolean = false
+    private var openingAutoSkipExecutedInEpisode: Boolean = false
     private var openingAutoSkipSuppressedByRewind: Boolean = false
     private var currentSeriesSkipKey: String = ""
     private var currentSeasonNum: Int = 0
@@ -1547,7 +1548,7 @@ class PlayerActivity : Activity() {
                     val durMs = exo.duration.coerceAtLeast(0L)
                     if (durMs > 0L && mkvChapters.isNotEmpty()) {
                         mkvSkipSegments = SkipSegmentsEngine.extractSkipSegmentsFromChapters(mkvChapters, durMs / 1000.0)
-                        mergedSkipSegments = SkipSegmentsEngine.mergeSkipSegments(mkvSkipSegments, remoteSkipSegments)
+                        recomputeMergedSkipSegments()
                         updateChapterUi(exo.currentPosition.coerceAtLeast(0L), durMs)
                     } else if (mkvChapters.isEmpty() && mkvProbeFinishedEmpty && !mkvRetryAfterReadyDone && !isLive && !noHistory) {
                         // Retry MKV chapters probe once after torrent stream is READY and peers are actively serving
@@ -2716,6 +2717,7 @@ class PlayerActivity : Activity() {
         lastChapterTicksCount = -1
         handledOrDismissedSkipKeys.clear()
         nextEpisodeDismissed = false
+        openingAutoSkipExecutedInEpisode = false
         openingAutoSkipSuppressedByRewind = false
         currentSeriesSkipKey = ""
         currentSeasonNum = 0
@@ -2834,11 +2836,17 @@ class PlayerActivity : Activity() {
 
     private fun onUserSeek(prevPosMs: Long, targetPosMs: Long, explicitBackward: Boolean = false) {
         if (::introEditorOverlay.isInitialized && introEditorOverlay.visibility == View.VISIBLE) return
-        if (explicitBackward || targetPosMs < prevPosMs - 1500L) {
+        val isBackward = explicitBackward || targetPosMs < prevPosMs - 1500L
+        if (!isBackward) return
+        val duringOpeningOffer = activeSkipOffer?.isNextEpisode == false
+        if (duringOpeningOffer) {
+            hideSkipOffer()
+        }
+        // Only suppress a *second* auto-skip in this episode when the user rewinds after an
+        // opening auto-skip already fired (or while an opening skip offer is currently active).
+        // Ordinary backward seeks earlier in the episode must not disable upcoming intro skips!
+        if (openingAutoSkipExecutedInEpisode || duringOpeningOffer) {
             openingAutoSkipSuppressedByRewind = true
-            if (activeSkipOffer?.isNextEpisode == false) {
-                hideSkipOffer()
-            }
         }
     }
 
@@ -3541,6 +3549,7 @@ class PlayerActivity : Activity() {
         setOsdVisible(false)
 
         // Reset skip suppression specifically for this test run so the skip button is guaranteed to demonstrate itself
+        openingAutoSkipExecutedInEpisode = false
         openingAutoSkipSuppressedByRewind = false
         previewTestOverride = introEditorIsPreviewTab
         val it = handledOrDismissedSkipKeys.keys.iterator()
@@ -3671,6 +3680,10 @@ class PlayerActivity : Activity() {
         val durSec = durMs / 1000.0
         mkvSkipSegments = SkipSegmentsEngine.extractSkipSegmentsFromChapters(chapters, durSec)
         recomputeMergedSkipSegments()
+        try {
+            val chSummary = chapters.joinToString { "${it.startSec.toInt()}..${it.endSec?.toInt() ?: -1}:'${it.title}'" }
+            android.util.Log.i("SmartSkip", "mkv chapters=[$chSummary] -> mkvSegs=$mkvSkipSegments merged=$mergedSkipSegments")
+        } catch (_: Throwable) {}
         updateChapterUi(player?.currentPosition?.coerceAtLeast(0L) ?: 0L, durMs)
     }
 
@@ -4077,6 +4090,9 @@ class PlayerActivity : Activity() {
 
         if (skipElapsedMs >= skipTotalMs) {
             handledOrDismissedSkipKeys[offer.key] = offer.windowStartSec
+            if (!offer.isNextEpisode) {
+                openingAutoSkipExecutedInEpisode = true
+            }
             hideSkipOffer()
             if (offer.isNextEpisode) {
                 if (offer.targetNextIdx in queueItems.indices && offer.targetNextIdx != queueIndex) {
