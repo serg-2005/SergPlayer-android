@@ -130,6 +130,7 @@ object HomeShowcaseView {
         var histItems = emptyList<UiMediaItem>()
         var histProgress = emptyMap<String, Float>()
         var seriesBadges = emptyMap<String, String>()
+        var newEpLabels = emptyMap<String, String>()
         var lastError: String? = null
         var isLoading = true
 
@@ -616,9 +617,19 @@ object HomeShowcaseView {
                         rowTotal = favItems.size
                     }
                     cat.id == "local:watched" -> {
-                        rowItems = histItems.map {
+                        val mapped = histItems.map {
                             val fav = isFavMatch(it)
                             if (fav != it.isFavorite) it.copy(isFavorite = fav) else it
+                        }
+                        // Sort series with an active new-episode badge first (preserving recency order inside each group).
+                        rowItems = mapped.sortedByDescending { item ->
+                            val nk = favoriteNameKey(item.cleanTitle)
+                            val cidClean = item.raw.optString("cardId", "").removePrefix("novinki:")
+                            val hasNew = newEpLabels.containsKey(item.id) ||
+                                newEpLabels.containsKey(item.url) ||
+                                (cidClean.isNotEmpty() && newEpLabels.containsKey(cidClean)) ||
+                                (nk.isNotEmpty() && newEpLabels.containsKey("name:$nk"))
+                            if (hasNew) 1 else 0
                         }
                         rowTotal = rowItems.size
                     }
@@ -798,6 +809,7 @@ object HomeShowcaseView {
                         fontScale = fontScale,
                         progressMap = progMap,
                         seriesBadges = seriesBadges,
+                        newEpLabels = newEpLabels,
                         cb = cb,
                         onOpenAll = {
                             if (cat.isGenre) openGenreOrPreset(cat) else cb.onOpenFeed(cat.id, cat.label)
@@ -893,23 +905,31 @@ object HomeShowcaseView {
 
                 val spArr = CoreBridge.optDataArray(CoreBridge.call("history.listSeriesProgress"))
                 val sBadges = mutableMapOf<String, String>()
+                val nLabels = mutableMapOf<String, String>()
                 for (i in 0 until spArr.length()) {
                     val sp = spArr.optJSONObject(i) ?: continue
                     val watchedArr = sp.optJSONArray("watchedEpisodes") ?: JSONArray()
                     val total = sp.optInt("totalEpisodes", 0)
+                    val sKey = sp.optString("seriesKey", "")
+                    val cid = sp.optString("cardId", "").removePrefix("novinki:")
+                    val ttl = favoriteNameKey(sp.optString("title", ""))
                     if (watchedArr.length() > 0 && total > 0) {
                         val badge = activity.getString(R.string.series_ep_progress, watchedArr.length(), total)
                         val frac = (watchedArr.length().toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                        val sKey = sp.optString("seriesKey", "")
-                        val cid = sp.optString("cardId", "")
-                        val ttl = favoriteNameKey(sp.optString("title", ""))
                         if (sKey.isNotEmpty()) { sBadges[sKey] = badge; hProg[sKey] = maxOf(hProg[sKey] ?: 0f, frac) }
                         if (cid.isNotEmpty()) { sBadges[cid] = badge; hProg[cid] = maxOf(hProg[cid] ?: 0f, frac) }
                         if (ttl.isNotEmpty()) { sBadges["name:$ttl"] = badge; hProg["name:$ttl"] = maxOf(hProg["name:$ttl"] ?: 0f, frac) }
                     }
+                    val newEp = sp.optString("newEpisodeLabel", "").trim()
+                    if (newEp.isNotEmpty()) {
+                        if (sKey.isNotEmpty()) nLabels[sKey] = newEp
+                        if (cid.isNotEmpty()) nLabels[cid] = newEp
+                        if (ttl.isNotEmpty()) nLabels["name:$ttl"] = newEp
+                    }
                 }
                 histProgress = hProg
                 seriesBadges = sBadges
+                newEpLabels = nLabels
 
                 val resp = CoreBridge.call("home.load", JSONObject().put("refresh", forceRefresh))
                 if (resp.optBoolean("ok")) {
@@ -1136,6 +1156,7 @@ object HomeShowcaseView {
         private val fontScale: Int,
         private val progressMap: Map<String, Float>,
         private val seriesBadges: Map<String, String>,
+        private val newEpLabels: Map<String, String>,
         private val cb: Callbacks,
         private val onOpenAll: () -> Unit,
         private val onTileFocused: (Int) -> Unit,
@@ -1311,11 +1332,27 @@ object HomeShowcaseView {
             }
 
             val nk = favoriteNameKey(item.cleanTitle)
-            val seriesBadge = seriesBadges[item.id]
-                ?: seriesBadges[item.url]
-                ?: (if (nk.isNotEmpty()) seriesBadges["name:$nk"] else null)
-                ?: item.badge
+            val cidClean = item.raw.optString("cardId", "").removePrefix("novinki:")
+            val newEpRaw = newEpLabels[item.id]
+                ?: newEpLabels[item.url]
+                ?: (if (cidClean.isNotEmpty()) newEpLabels[cidClean] else null)
+                ?: (if (nk.isNotEmpty()) newEpLabels["name:$nk"] else null)
+                .orEmpty()
+            val seriesBadge = if (newEpRaw.isNotEmpty()) {
+                card.context.getString(R.string.series_new_ep_badge_fmt, newEpRaw)
+            } else {
+                seriesBadges[item.id]
+                    ?: seriesBadges[item.url]
+                    ?: (if (cidClean.isNotEmpty()) seriesBadges[cidClean] else null)
+                    ?: (if (nk.isNotEmpty()) seriesBadges["name:$nk"] else null)
+                    ?: item.badge
+            }
             badgeTv.text = seriesBadge
+            badgeTv.background = pillBg(
+                card.context,
+                if (newEpRaw.isNotEmpty()) ThemeEngine.blendAlpha(ThemeEngine.tokens.accent, 0.92f)
+                else Color.parseColor("#CC0F172A"),
+            )
             badgeTv.visibility = if (seriesBadge.isNotEmpty()) View.VISIBLE else View.GONE
             starIv.visibility = if (item.isFavorite) View.VISIBLE else View.GONE
 

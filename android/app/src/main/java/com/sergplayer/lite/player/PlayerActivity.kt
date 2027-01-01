@@ -80,6 +80,8 @@ import com.sergplayer.lite.SergApp
 import com.sergplayer.lite.ui.FocusTrapDialog
 import com.sergplayer.lite.ui.ThemeEngine
 import com.sergplayer.lite.ui.UiIcons
+import com.sergplayer.lite.ui.cleanReleaseTitle
+import com.sergplayer.lite.ui.extractEpisodeTag
 import com.sergplayer.lite.ui.favoriteNameKey
 import com.sergplayer.lite.ui.normalizeSeriesKey
 import com.sergplayer.lite.ui.stripEpisodeSuffix
@@ -219,6 +221,11 @@ class PlayerActivity : Activity() {
     private var introHoldRunnable: Runnable? = null
     private var introHoldStartRealMs: Long = 0L
     private var introHoldActiveView: View? = null
+    private var tracksRestoredForEpisode: Boolean = false
+    private var lastSavedAudioPref: JSONObject? = null
+    private var lastSavedSubPref: JSONObject? = null
+    private var preloadedTrackPrefKey: String = ""
+    private var preloadedTrackPref: JSONObject? = null
 
     private lateinit var drawerOverlay: LinearLayout
     private lateinit var drawerList: LinearLayout
@@ -586,7 +593,7 @@ class PlayerActivity : Activity() {
             contentDesc = getString(R.string.common_close),
             iconTintOverride = Color.WHITE,
         ).apply {
-            setOnClickListener { saveProgress(force = true); finish() }
+            setOnClickListener { saveProgress(); finish() }
         }
         topRow.addView(logoIv, LinearLayout.LayoutParams(dp(30), dp(30)))
         topRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1201,6 +1208,7 @@ class PlayerActivity : Activity() {
             applySubtitleStyle()
             applyAspectMode()
             loadEpgBanner()
+            preloadSeriesPrefsAsync()
 
             if (!noHistory && startPosMs > 30_000L && !resumePrompted) {
                 resumePrompted = true
@@ -1350,12 +1358,23 @@ class PlayerActivity : Activity() {
         }
 
         val trackSelector = DefaultTrackSelector(this).apply {
-            setParameters(
-                buildUponParameters()
-                    .setExceedVideoConstraintsIfNecessary(true)
-                    .setExceedAudioConstraintsIfNecessary(true)
-                    .setExceedRendererCapabilitiesIfNecessary(true),
-            )
+            val b = buildUponParameters()
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedAudioConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
+            val savedAudioLang = preloadedTrackPref?.optJSONObject("audio")?.optString("lang", "").orEmpty().trim()
+            val appLang = Locale.getDefault().language.lowercase(Locale.US)
+            if (savedAudioLang.isNotEmpty()) {
+                b.setPreferredAudioLanguages(savedAudioLang)
+            } else if (appLang == "ru" || appLang == "be" || appLang == "kk") {
+                b.setPreferredAudioLanguages("rus", "ru")
+            } else if (appLang.isNotEmpty()) {
+                b.setPreferredAudioLanguages(appLang)
+            }
+            if (preloadedTrackPref?.optJSONObject("subtitle")?.optBoolean("off", false) == true) {
+                b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            }
+            setParameters(b)
         }
 
         val baseExtractors = DefaultExtractorsFactory()
@@ -1550,14 +1569,14 @@ class PlayerActivity : Activity() {
                         mkvSkipSegments = SkipSegmentsEngine.extractSkipSegmentsFromChapters(mkvChapters, durMs / 1000.0)
                         recomputeMergedSkipSegments()
                         updateChapterUi(exo.currentPosition.coerceAtLeast(0L), durMs)
-                    } else if (mkvChapters.isEmpty() && mkvProbeFinishedEmpty && !mkvRetryAfterReadyDone && !isLive && !noHistory) {
-                        // Retry MKV chapters probe once after torrent stream is READY and peers are actively serving
+                    } else if (mkvChapters.isEmpty() && !mkvRetryAfterReadyDone && !isLive && !noHistory && (isTorrent || mkvProbeFinishedEmpty)) {
+                        // Probe MKV chapters once AFTER stream is READY (avoids competing with ExoPlayer's initial torrent buffering)
                         mkvRetryAfterReadyDone = true
                         retryMkvChaptersAfterReady()
                     }
                 }
                 if (playbackState == Player.STATE_ENDED) {
-                    saveProgress(force = true)
+                    saveProgress()
                     hideSkipOffer()
                     if (queueItems.size > 1 && !isLive) {
                         if (nextEpisodeDismissed) {
@@ -1606,6 +1625,7 @@ class PlayerActivity : Activity() {
                     if (it.droppedBufferCount > droppedFrames) droppedFrames = it.droppedBufferCount
                 }
                 updatePlayerButtonsVisibility(tracks)
+                restoreSeriesTrackPrefsIfNeeded(tracks)
                 refreshTopChips()
                 if (infoPanel.visibility == View.VISIBLE) refreshInfoPanel(lastTorrentStat)
             }
@@ -1864,7 +1884,7 @@ class PlayerActivity : Activity() {
         if (queueItems.isEmpty()) return
         val nextIdx = (queueIndex + delta).coerceIn(0, queueItems.lastIndex)
         if (nextIdx == queueIndex) return
-        saveProgress(force = true)
+        saveProgress()
         queueIndex = nextIdx
         val q = queueItems[queueIndex]
         streamUrl = q.optString("url")
@@ -2309,6 +2329,7 @@ class PlayerActivity : Activity() {
                 "__off__" -> {
                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                    saveSeriesSubtitlePref(off = true, name = null, lang = null, index = null)
                 }
                 "__sub_settings__" -> {
                     openingSubSettings = true
@@ -2316,10 +2337,12 @@ class PlayerActivity : Activity() {
                 }
                 else -> {
                     val (group, trackIdx) = trackRefs.getOrNull(picked.value.toIntOrNull() ?: -1) ?: return@showSelect
+                    val fmt = group.getTrackFormat(trackIdx)
                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                         .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIdx))
                         .build()
+                    saveSeriesSubtitlePref(off = false, name = fmt.label, lang = fmt.language, index = trackIdx)
                 }
             }
         }
@@ -2337,7 +2360,7 @@ class PlayerActivity : Activity() {
     private fun launchExternalSystemChooser() {
         val pos = player?.currentPosition?.coerceAtLeast(0L) ?: startPosMs
         player?.pause()
-        saveProgress(force = true)
+        saveProgress()
         ExternalPlayerLauncher.launch(this, "system", streamUrl, title, pos, headersJson, subtitlesJson)
     }
 
@@ -2392,33 +2415,131 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun formatAudioCodecBadge(mime: String?): String {
+        val m = mime?.lowercase(Locale.US).orEmpty()
+        return when {
+            m.contains("eac3-joc") -> "Dolby Digital+ Atmos"
+            m.contains("eac3") -> "Dolby Digital+"
+            m.contains("ac3") -> "Dolby Digital"
+            m.contains("truehd") -> "TrueHD"
+            m.contains("dts-hd") || m.contains("dtshd") -> "DTS-HD"
+            m.contains("dts") -> "DTS"
+            m.contains("mp4a") || m.contains("aac") -> "AAC"
+            m.contains("opus") -> "Opus"
+            m.contains("flac") -> "FLAC"
+            m.contains("vorbis") -> "Vorbis"
+            m.contains("mpeg") -> "MP3"
+            m.contains("raw") || m.contains("pcm") -> "PCM"
+            m.isNotEmpty() -> m.substringAfter('/').uppercase(Locale.US)
+            else -> ""
+        }
+    }
+
+    private fun iso2LangBadge(lang: String?): String {
+        val base = lang?.trim()?.lowercase(Locale.US)?.substringBefore('-')?.substringBefore('_').orEmpty()
+        if (base.isEmpty() || base == "und" || base == "unk") return ""
+        return when (base) {
+            "rus", "ru" -> "RU"
+            "eng", "en" -> "EN"
+            "ukr", "uk" -> "UK"
+            "bel", "be" -> "BE"
+            "kaz", "kk" -> "KK"
+            "deu", "ger", "de" -> "DE"
+            "fra", "fre", "fr" -> "FR"
+            "spa", "es" -> "ES"
+            "ita", "it" -> "IT"
+            "por", "pt" -> "PT"
+            "jpn", "ja" -> "JA"
+            "kor", "ko" -> "KO"
+            "zho", "chi", "zh" -> "ZH"
+            "pol", "pl" -> "PL"
+            "tur", "tr" -> "TR"
+            else -> base.take(2).uppercase(Locale.US)
+        }
+    }
+
     private fun showTrackPicker(trackType: Int) {
         val exo = player ?: return
         val options = mutableListOf<FocusTrapDialog.Option>()
         val trackRefs = mutableListOf<Pair<Tracks.Group, Int>>()
+        var selectedVal: String? = null
         if (trackType == C.TRACK_TYPE_TEXT) options.add(FocusTrapDialog.Option("__off__", getString(R.string.player_sub_off)))
         for (g in exo.currentTracks.groups) {
             if (g.type != trackType) continue
             for (i in 0 until g.length) {
                 val fmt = g.getTrackFormat(i)
-                val label = listOfNotNull(fmt.label, fmt.language?.uppercase(Locale.US), fmt.sampleMimeType?.substringAfter('/')).joinToString(" · ").ifBlank { "Track ${trackRefs.size + 1}" }
-                options.add(FocusTrapDialog.Option(trackRefs.size.toString(), (if (g.isTrackSelected(i)) "✓ " else "") + label))
+                val idxStr = trackRefs.size.toString()
+                if (g.isTrackSelected(i)) selectedVal = idxStr
+                if (trackType == C.TRACK_TYPE_AUDIO) {
+                    val langCode = iso2LangBadge(fmt.language)
+                    val langTitle = fmt.language?.let {
+                        val loc = Locale(it)
+                        loc.getDisplayLanguage(Locale.getDefault()).replaceFirstChar { c -> c.titlecase(Locale.getDefault()) }
+                    }.orEmpty()
+                    val title = fmt.label?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: langTitle.takeIf { it.isNotEmpty() }
+                        ?: "Track ${trackRefs.size + 1}"
+                    val ch = fmt.channelCount
+                    val chDesc = when {
+                        ch >= 6 -> getString(R.string.player_audio_surround)
+                        ch == 2 -> getString(R.string.player_audio_stereo)
+                        ch == 1 -> getString(R.string.player_audio_mono)
+                        ch > 0 -> getString(R.string.player_audio_channels_fmt, ch)
+                        else -> ""
+                    }
+                    val layoutChip = when {
+                        ch >= 8 -> "7.1"
+                        ch >= 6 -> "5.1"
+                        ch == 2 -> "2.0"
+                        ch == 1 -> "1.0"
+                        else -> ""
+                    }
+                    val codecChip = formatAudioCodecBadge(fmt.sampleMimeType)
+                    val chips = listOf(layoutChip, codecChip).filter { it.isNotEmpty() }
+                    options.add(
+                        FocusTrapDialog.Option(
+                            value = idxStr,
+                            label = title,
+                            subtitle = chDesc,
+                            badge = langCode,
+                            chips = chips,
+                        )
+                    )
+                } else {
+                    val label = listOfNotNull(fmt.label, fmt.language?.uppercase(Locale.US), fmt.sampleMimeType?.substringAfter('/'))
+                        .joinToString(" · ")
+                        .ifBlank { "Track ${trackRefs.size + 1}" }
+                    options.add(FocusTrapDialog.Option(idxStr, label))
+                }
                 trackRefs.add(g to i)
             }
         }
         val titleRes = if (trackType == C.TRACK_TYPE_AUDIO) R.string.player_audio_tracks else R.string.player_sub_tracks
-        val dlg = FocusTrapDialog.showSelect(this, getString(titleRes), options) { picked ->
+        val dlg = FocusTrapDialog.showSelect(this, getString(titleRes), options, selectedVal) { picked ->
             if (picked.value == "__off__") {
                 exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                saveSeriesSubtitlePref(off = true, name = null, lang = null, index = null)
                 return@showSelect
             }
             val (group, trackIdx) = trackRefs.getOrNull(picked.value.toIntOrNull() ?: -1) ?: return@showSelect
+            val fmt = group.getTrackFormat(trackIdx)
             exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(trackType, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIdx))
                 .build()
+            if (trackType == C.TRACK_TYPE_AUDIO) {
+                saveSeriesAudioPref(name = fmt.label, lang = fmt.language, index = trackIdx)
+            } else if (trackType == C.TRACK_TYPE_TEXT) {
+                saveSeriesSubtitlePref(off = false, name = fmt.label, lang = fmt.language, index = trackIdx)
+            }
         }
-        trackDialog(dlg)
+        trackDialog(dlg) {
+            if (trackType == C.TRACK_TYPE_AUDIO && osdVisible && osdButtonsMode) {
+                bottomOverlay.postDelayed({
+                    if (osdVisible && osdButtonsMode) focusControl(btnAudio)
+                }, 40L)
+            }
+        }
     }
 
     private fun buildSubSettingsOverlay() {
@@ -2739,8 +2860,9 @@ class PlayerActivity : Activity() {
     private fun resolveSeriesSkipKey(itemObj: JSONObject, imdbId: String): String {
         val normImdb = imdbId.trim().lowercase(Locale.ROOT)
         if (SkipSegmentsEngine.isValidImdbId(normImdb)) return "imdb:$normImdb"
-        val cardId = itemObj.optString("cardId", "").trim()
-        if (cardId.isNotEmpty()) return "card:$cardId"
+        val rawCardId = itemObj.optString("cardId", "").trim()
+        val cardId = rawCardId.removePrefix("novinki:card:").removePrefix("card:novinki:").removePrefix("novinki:")
+        if (cardId.isNotEmpty()) return SkipPrefs.normalizeSkipKey("card:$cardId")
         val seriesTitle = itemObj.optString("seriesTitle", "").trim()
         val baseTitle = seriesTitle.ifBlank {
             stripEpisodeSuffix(title).ifBlank {
@@ -2752,11 +2874,203 @@ class PlayerActivity : Activity() {
         return itemObj.optString("id", "").trim().ifBlank { streamUrl }
     }
 
+    private fun saveSeriesAudioPref(name: String?, lang: String?, index: Int?) {
+        val key = ensureSeriesSkipKey()
+        if (key.isEmpty()) return
+        val audio = JSONObject()
+        if (!name.isNullOrBlank()) audio.put("name", name)
+        if (!lang.isNullOrBlank()) audio.put("lang", lang)
+        if (index != null && index >= 0) audio.put("index", index)
+        lastSavedAudioPref = audio
+        val payload = JSONObject().put("seriesKey", key).put("audio", audio)
+        lastSavedSubPref?.let { payload.put("subtitle", it) }
+        scope.launch {
+            CoreBridge.call("trackPrefs.set", payload)
+        }
+    }
+
+    private fun saveSeriesSubtitlePref(off: Boolean, name: String?, lang: String?, index: Int?) {
+        val key = ensureSeriesSkipKey()
+        if (key.isEmpty()) return
+        val sub = JSONObject().put("off", off)
+        if (!off) {
+            if (!name.isNullOrBlank()) sub.put("name", name)
+            if (!lang.isNullOrBlank()) sub.put("lang", lang)
+            if (index != null && index >= 0) sub.put("index", index)
+        }
+        lastSavedSubPref = sub
+        val payload = JSONObject().put("seriesKey", key).put("subtitle", sub)
+        lastSavedAudioPref?.let { payload.put("audio", it) }
+        scope.launch {
+            CoreBridge.call("trackPrefs.set", payload)
+        }
+    }
+
+    private fun findMatchingTrack(
+        tracks: Tracks,
+        trackType: Int,
+        wantName: String,
+        wantLang: String,
+        wantIdx: Int,
+    ): Pair<Tracks.Group, Int>? {
+        val candidates = mutableListOf<Pair<Tracks.Group, Int>>()
+        for (g in tracks.groups) {
+            if (g.type != trackType) continue
+            for (i in 0 until g.length) {
+                if (g.isTrackSupported(i)) candidates.add(g to i)
+            }
+        }
+        if (candidates.isEmpty()) return null
+        if (wantName.isNotEmpty()) {
+            candidates.firstOrNull { (g, i) ->
+                g.getTrackFormat(i).label?.equals(wantName, ignoreCase = true) == true
+            }?.let { return it }
+            candidates.firstOrNull { (g, i) ->
+                g.getTrackFormat(i).label?.contains(wantName, ignoreCase = true) == true
+            }?.let { return it }
+        }
+        if (wantLang.isNotEmpty()) {
+            candidates.firstOrNull { (g, i) ->
+                g.getTrackFormat(i).language?.equals(wantLang, ignoreCase = true) == true
+            }?.let { return it }
+        }
+        if (wantIdx >= 0) {
+            candidates.firstOrNull { (_, i) -> i == wantIdx }?.let { return it }
+            candidates.getOrNull(wantIdx)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun preloadSeriesPrefsAsync() {
+        if (isLive || noHistory) return
+        val itemObj = try { JSONObject(itemJson) } catch (_: Throwable) { JSONObject() }
+        val imdbId = itemObj.optString("imdbId", "").ifBlank { itemObj.optString("imdb_id", "") }.trim()
+        val key = resolveSeriesSkipKey(itemObj, imdbId)
+        if (key.isEmpty()) return
+        currentSeriesSkipKey = key
+        val (ranges, trackPref) = withContext(Dispatchers.IO) {
+            val r = SkipPrefs.getSeriesSkipRanges(this@PlayerActivity, key)
+            val tp = try {
+                val resp = CoreBridge.callSync("trackPrefs.get", JSONObject().put("seriesKey", key))
+                if (resp.optBoolean("ok")) CoreBridge.optDataObject(resp) else JSONObject()
+            } catch (_: Throwable) {
+                JSONObject()
+            }
+            r to tp
+        }
+        manualSeriesSkipRanges = ranges
+        preloadedTrackPrefKey = key
+        preloadedTrackPref = trackPref
+    }
+
+    private fun restoreSeriesTrackPrefsIfNeeded(tracks: Tracks) {
+        if (tracksRestoredForEpisode || isLive || noHistory) return
+        val hasAudioOrText = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO || it.type == C.TRACK_TYPE_TEXT }
+        if (!hasAudioOrText) return
+        val exo = player ?: return
+        val key = ensureSeriesSkipKey()
+        if (key.isEmpty()) {
+            tracksRestoredForEpisode = true
+            return
+        }
+        tracksRestoredForEpisode = true
+        val pref = if (preloadedTrackPrefKey == key && preloadedTrackPref != null) {
+            preloadedTrackPref!!
+        } else {
+            try {
+                val resp = CoreBridge.callSync("trackPrefs.get", JSONObject().put("seriesKey", key))
+                if (resp.optBoolean("ok")) CoreBridge.optDataObject(resp) else JSONObject()
+            } catch (_: Throwable) {
+                JSONObject()
+            }
+        }
+        var builder = exo.trackSelectionParameters.buildUpon()
+        var changed = false
+        val hasSavedAudio = pref.optJSONObject("audio") != null
+        pref.optJSONObject("audio")?.let { a ->
+            lastSavedAudioPref = a
+            val match = findMatchingTrack(
+                tracks = tracks,
+                trackType = C.TRACK_TYPE_AUDIO,
+                wantName = a.optString("name", "").trim(),
+                wantLang = a.optString("lang", "").trim(),
+                wantIdx = if (a.has("index") && !a.isNull("index")) a.optInt("index", -1) else -1,
+            )
+            if (match != null && !match.first.isTrackSelected(match.second)) {
+                builder = builder
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                    .setOverrideForType(TrackSelectionOverride(match.first.mediaTrackGroup, match.second))
+                changed = true
+            }
+        }
+        if (!hasSavedAudio && Locale.getDefault().language.equals("ru", ignoreCase = true)) {
+            fun isRussianFormat(fmt: androidx.media3.common.Format): Boolean {
+                val l = fmt.language?.trim()?.lowercase(Locale.US).orEmpty()
+                if (l == "ru" || l == "rus" || l.startsWith("ru-") || l.startsWith("ru_")) return true
+                val lbl = fmt.label?.trim().orEmpty()
+                return lbl.any { it in '\u0400'..'\u04ff' } ||
+                    Regex("""\b(?:rus|russian)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lbl)
+            }
+            val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            val curIsRussian = audioGroups.any { g ->
+                (0 until g.length).any { i -> g.isTrackSelected(i) && isRussianFormat(g.getTrackFormat(i)) }
+            }
+            if (!curIsRussian) {
+                var ruMatch: Pair<Tracks.Group, Int>? = null
+                for (g in audioGroups) {
+                    for (i in 0 until g.length) {
+                        if (g.isTrackSupported(i) && isRussianFormat(g.getTrackFormat(i))) {
+                            ruMatch = g to i
+                            break
+                        }
+                    }
+                    if (ruMatch != null) break
+                }
+                if (ruMatch != null && !ruMatch.first.isTrackSelected(ruMatch.second)) {
+                    builder = builder
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .setOverrideForType(TrackSelectionOverride(ruMatch.first.mediaTrackGroup, ruMatch.second))
+                    changed = true
+                }
+            }
+        }
+        pref.optJSONObject("subtitle")?.let { s ->
+            lastSavedSubPref = s
+            if (s.optBoolean("off", false)) {
+                val anySubSelected = tracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
+                if (anySubSelected || !exo.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+                    builder = builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    changed = true
+                }
+            } else {
+                val match = findMatchingTrack(
+                    tracks = tracks,
+                    trackType = C.TRACK_TYPE_TEXT,
+                    wantName = s.optString("name", "").trim(),
+                    wantLang = s.optString("lang", "").trim(),
+                    wantIdx = if (s.has("index") && !s.isNull("index")) s.optInt("index", -1) else -1,
+                )
+                if (match != null && !match.first.isTrackSelected(match.second)) {
+                    builder = builder
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(match.first.mediaTrackGroup, match.second))
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            exo.trackSelectionParameters = builder.build()
+        }
+    }
+
     private fun ensureSeriesSkipKey(): String {
         if (currentSeriesSkipKey.isNotEmpty()) return currentSeriesSkipKey
         val itemObj = try { JSONObject(itemJson) } catch (_: Throwable) { JSONObject() }
         val imdbId = itemObj.optString("imdbId", "").ifBlank { itemObj.optString("imdb_id", "") }.trim()
         currentSeriesSkipKey = resolveSeriesSkipKey(itemObj, imdbId)
+        tracksRestoredForEpisode = false
+        lastSavedAudioPref = null
+        lastSavedSubPref = null
         manualSeriesSkipRanges = SkipPrefs.getSeriesSkipRanges(this, currentSeriesSkipKey)
         return currentSeriesSkipKey
     }
@@ -3627,26 +3941,34 @@ class PlayerActivity : Activity() {
             isAnime
 
         currentSeriesSkipKey = resolveSeriesSkipKey(itemObj, imdbId)
-        manualSeriesSkipRanges = SkipPrefs.getSeriesSkipRanges(this, currentSeriesSkipKey)
+        tracksRestoredForEpisode = false
+        lastSavedAudioPref = null
+        lastSavedSubPref = null
+        if (preloadedTrackPrefKey != currentSeriesSkipKey) {
+            manualSeriesSkipRanges = SkipPrefs.getSeriesSkipRanges(this, currentSeriesSkipKey)
+        }
         updateIntroSkipButtonState()
         recomputeMergedSkipSegments()
 
         segmentsLoadJob = scope.launch {
-            // Child 1: MKV Chapters over HTTP Range (fast local/HTTP probe — feeds both Chapters UI and Skip priority 1)
-            launch {
-                val chapters = withContext(Dispatchers.IO) {
-                    MkvChaptersParser.fetchMkvChapters(okHttpClient, targetUrl, headersMap)
-                }
-                if (streamUrl != targetUrl) return@launch
-                if (chapters.isEmpty()) {
-                    mkvProbeFinishedEmpty = true
-                    if (player?.playbackState == Player.STATE_READY && !mkvRetryAfterReadyDone) {
-                        mkvRetryAfterReadyDone = true
-                        retryMkvChaptersAfterReady()
+            // Child 1: MKV Chapters over HTTP Range.
+            // For torrent streams, defer until Player.STATE_READY so initial piece bandwidth goes 100% to ExoPlayer.
+            if (!isTorrent) {
+                launch {
+                    val chapters = withContext(Dispatchers.IO) {
+                        MkvChaptersParser.fetchMkvChapters(okHttpClient, targetUrl, headersMap)
                     }
-                    return@launch
+                    if (streamUrl != targetUrl) return@launch
+                    if (chapters.isEmpty()) {
+                        mkvProbeFinishedEmpty = true
+                        if (player?.playbackState == Player.STATE_READY && !mkvRetryAfterReadyDone) {
+                            mkvRetryAfterReadyDone = true
+                            retryMkvChaptersAfterReady()
+                        }
+                        return@launch
+                    }
+                    applyLoadedMkvChapters(chapters)
                 }
-                applyLoadedMkvChapters(chapters)
             }
 
             // Child 2: Remote skip DBs (TheIntroDB v3/v2 + IntroDB + SkipDB + AniSkip in parallel)
@@ -3701,7 +4023,7 @@ class PlayerActivity : Activity() {
             }
         } catch (_: Throwable) {}
         scope.launch {
-            kotlinx.coroutines.delay(1500L)
+            kotlinx.coroutines.delay(if (isTorrent) 500L else 1500L)
             if (streamUrl != targetUrl || mkvChapters.isNotEmpty()) return@launch
             val chapters = withContext(Dispatchers.IO) {
                 MkvChaptersParser.fetchMkvChapters(okHttpClient, targetUrl, headersMap)
@@ -4141,7 +4463,7 @@ class PlayerActivity : Activity() {
         evaluateSkipAndNextOffer(pos, dur)
 
         if (System.currentTimeMillis() - lastSavedAtMs > 10_000L && pos > 5_000L && !isLive && !noHistory) {
-            saveProgress(force = false)
+            saveProgress()
         }
 
         if (isTorrent || infoPanel.visibility == View.VISIBLE) {
@@ -4204,12 +4526,13 @@ class PlayerActivity : Activity() {
         handler.postDelayed(hidePulseRunnable, 700L)
     }
 
-    private fun saveProgress(force: Boolean) {
+    private fun saveProgress() {
         val exo = player ?: return
         if (isLive || noHistory) return
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val dur = exo.duration.coerceAtLeast(0L)
-        if (!force && pos < 5_000L) return
+        // Below 5 s is never a resume point; saving it (even on pause/destroy) would erase an earlier one.
+        if (pos < 5_000L) return
         lastSavedAtMs = System.currentTimeMillis()
         try {
             val itemObj = JSONObject(itemJson)
@@ -4226,22 +4549,42 @@ class PlayerActivity : Activity() {
             if (tUrl.isNotEmpty()) payload.put("torrentUrl", tUrl)
             CoreBridge.callSync("history.save", payload)
 
-            // Record per-series episode progress when playing multi-episode queues or cards
-            if (queueItems.size > 1 && pos >= 10_000L) {
-                val cardId = itemObj.optString("cardId", "")
-                val seriesTitle = itemObj.optString("seriesTitle", "").ifBlank { stripEpisodeSuffix(title).ifBlank { title } }
-                val sKey = cardId.ifBlank { normalizeSeriesKey(seriesTitle) }.ifBlank { itemObj.optString("id", streamUrl) }
-                val epTag = itemObj.optString("id", "").ifBlank { title }
-                CoreBridge.callSync(
-                    "history.saveSeriesProgress",
-                    JSONObject()
-                        .put("seriesKey", sKey)
-                        .put("cardId", cardId)
-                        .put("title", seriesTitle)
-                        .put("episodeTag", epTag)
-                        .put("episode", queueIndex + 1)
-                        .put("totalEpisodes", queueItems.size),
-                )
+            // Record per-series episode progress for multi-episode queues AND single-file series episodes
+            val parsedEpForSave = SkipSegmentsEngine.parseEpisodeFromTitle(title, queueItems.size)
+                ?: SkipSegmentsEngine.parseEpisodeFromTitle(itemObj.optString("name", ""), queueItems.size)
+            val rawCardId = itemObj.optString("cardId", "").trim()
+            val cleanCardId = rawCardId.removePrefix("novinki:card:").removePrefix("card:novinki:").removePrefix("novinki:")
+            val isSeriesSave = queueItems.size > 1 ||
+                parsedEpForSave != null ||
+                cleanCardId.startsWith("series:", ignoreCase = true) ||
+                itemObj.optString("catalogKind", "").contains("series", ignoreCase = true) ||
+                itemObj.optString("kind", "").contains("series", ignoreCase = true)
+            if (isSeriesSave && pos >= 10_000L) {
+                val seriesTitle = itemObj.optString("seriesTitle", "").ifBlank { cleanReleaseTitle(title).ifBlank { stripEpisodeSuffix(title).ifBlank { title } } }
+                val sKey = if (cleanCardId.isNotEmpty()) "card:$cleanCardId" else normalizeSeriesKey(seriesTitle).ifBlank { itemObj.optString("id", streamUrl) }
+                val seasonNum = parsedEpForSave?.season ?: itemObj.optInt("season", 0)
+                val episodeNum = parsedEpForSave?.episode ?: if (queueItems.size > 1) queueIndex + 1 else itemObj.optInt("episode", 0)
+                val epTag = when {
+                    seasonNum > 0 && episodeNum > 0 -> "s${seasonNum}e${episodeNum}"
+                    episodeNum > 0 -> "e${episodeNum}"
+                    else -> extractEpisodeTag(title).lowercase(Locale.US).ifBlank { itemObj.optString("id", "").ifBlank { title } }
+                }
+                val spPayload = JSONObject()
+                    .put("seriesKey", sKey)
+                    .put("cardId", cleanCardId)
+                    .put("title", seriesTitle)
+                    .put("episodeTag", epTag)
+                    .put("season", seasonNum)
+                    .put("episode", episodeNum)
+                    .put("totalEpisodes", if (queueItems.size > 1) queueItems.size else 0)
+                val kpId = itemObj.optString("kpId", "").trim()
+                val imdbId = itemObj.optString("imdbId", "").ifBlank { itemObj.optString("imdb_id", "") }.trim()
+                val logo = itemObj.optString("logo", "").ifBlank { itemObj.optString("poster", "") }.trim()
+                if (kpId.isNotEmpty()) spPayload.put("kpId", kpId)
+                if (imdbId.isNotEmpty()) spPayload.put("imdbId", imdbId)
+                if (tUrl.isNotEmpty()) spPayload.put("btih", tUrl)
+                if (logo.isNotEmpty()) spPayload.put("logo", logo)
+                CoreBridge.callSync("history.saveSeriesProgress", spPayload)
             }
         } catch (_: Throwable) {}
     }
@@ -4748,7 +5091,7 @@ class PlayerActivity : Activity() {
                         if (infoPanel.visibility == View.VISIBLE) {
                             infoPanel.visibility = View.GONE
                         } else {
-                            saveProgress(force = true)
+                            saveProgress()
                             finish()
                         }
                     }
@@ -4919,7 +5262,7 @@ class PlayerActivity : Activity() {
 
     override fun onPause() {
         stopIntroHoldRepeat()
-        saveProgress(force = true)
+        saveProgress()
         super.onPause()
     }
 
@@ -4939,7 +5282,7 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        saveProgress(force = true)
+        saveProgress()
         releasePlayer()
         scope.cancel()
         if (isTorrent && !keepTorrentAlive) {

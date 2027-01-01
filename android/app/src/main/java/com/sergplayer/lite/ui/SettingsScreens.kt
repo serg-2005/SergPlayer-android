@@ -111,9 +111,10 @@ object SettingsScreens {
             CatDef("player", R.string.settings_tab_player, R.string.settings_cat_player_desc, R.drawable.ic_ui_settings),
             CatDef("edge", R.string.settings_tab_edge, R.string.settings_cat_edge_desc, R.drawable.ic_ui_layers),
             CatDef("ui", R.string.settings_tab_ui_skins, R.string.settings_cat_ui_desc, R.drawable.ic_ui_grid),
+            CatDef("profiles", R.string.settings_tab_profiles, R.string.settings_cat_profiles_desc, R.drawable.ic_ui_star),
             CatDef("about", R.string.settings_tab_about, R.string.settings_cat_about_desc, R.drawable.ic_ui_info),
         )
-        val validViews = setOf("root", "player", "edge", "ui", "about", "diag")
+        val validViews = setOf("root", "player", "edge", "ui", "profiles", "about", "diag")
         var currentView = if (initialTab in validViews) initialTab else "root"
 
         fun focusFirstContentRow() {
@@ -140,7 +141,7 @@ object SettingsScreens {
                 openView("about", true)
                 true
             }
-            "player", "edge", "ui", "about" -> {
+            "player", "edge", "ui", "profiles", "about" -> {
                 openView("root", true)
                 true
             }
@@ -166,6 +167,7 @@ object SettingsScreens {
                     "player" -> "$settingsLabel › ${activity.getString(R.string.settings_tab_player)}"
                     "edge" -> "$settingsLabel › ${activity.getString(R.string.settings_tab_edge)}"
                     "ui" -> "$settingsLabel › ${activity.getString(R.string.settings_tab_ui_skins)}"
+                    "profiles" -> "$settingsLabel › ${activity.getString(R.string.settings_tab_profiles)}"
                     "about" -> "$settingsLabel › ${activity.getString(R.string.settings_tab_about)}"
                     "diag" -> "$settingsLabel › ${activity.getString(R.string.settings_tab_about)} › ${activity.getString(R.string.settings_tab_diag)}"
                     else -> settingsLabel
@@ -201,6 +203,7 @@ object SettingsScreens {
                 "player" -> renderPlayerTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow, onSettingsChanged)
                 "edge" -> renderEdgeTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow)
                 "ui" -> renderUiTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow, onUiScaleChanged, onLanguageChanged, onPickLocalFile, onSettingsChanged)
+                "profiles" -> renderProfilesTab(activity, scope, scroll, contentBox, focusContent, -1, onUpFromFirstRow, ::focusFirstContentRow, onPickLocalFile, onSettingsChanged)
                 "about" -> renderAboutTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onOpenDiag = { openView("diag", true) }, onUiScaleChanged = onUiScaleChanged, onLanguageChanged = onLanguageChanged, onSettingsChanged = onSettingsChanged)
                 "diag" -> renderDiagTab(activity, scope, contentBox, focusContent, onUpFromFirstRow, ::focusFirstContentRow, onSettingsChanged)
             }
@@ -543,6 +546,7 @@ object SettingsScreens {
         }
     }
 
+
     /**
      * Exact webOS `sp.net.edge` Edge Proxy & Network tab:
      *  1. Enable Edge Gateway cascade (On / Off)
@@ -628,6 +632,7 @@ object SettingsScreens {
             }
         }
     }
+
 
     private fun renderUiTab(
         activity: Activity,
@@ -1131,6 +1136,337 @@ object SettingsScreens {
                 curRow?.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             }
             box.addView(skinGrid)
+
+            if (focusRowIndex >= 0) {
+                restoreFocusAndScroll(scroll, box, focusRowIndex, savedScrollY)
+            } else if (focusContent) {
+                focusFirst()
+            }
+        }
+    }
+
+    private fun renderProfilesTab(
+        activity: Activity,
+        scope: CoroutineScope,
+        scroll: ScrollView,
+        box: LinearLayout,
+        focusContent: Boolean,
+        focusRowIndex: Int,
+        onUpFromFirst: () -> Unit,
+        focusFirst: () -> Unit,
+        onPickLocalFile: (((android.net.Uri) -> Unit) -> Unit)?,
+        onSettingsChanged: () -> Unit,
+    ) {
+        scope.launch {
+            val profilesResp = CoreBridge.call("profiles.list")
+            val profilesData = CoreBridge.optDataObject(profilesResp)
+            val (activeId, profiles) = ProfileDialogs.parseProfilesResponse(profilesResp)
+            val activeProfile = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
+            var askOnStart = profilesData.optBoolean("askOnStart", false)
+
+            val wdCfg = CoreBridge.optDataObject(CoreBridge.call("sync.webdavGetConfig"))
+            val savedScrollY = if (focusRowIndex >= 0) scroll.scrollY else 0
+            box.removeAllViews()
+
+            fun reload(rowIdx: Int) {
+                renderProfilesTab(activity, scope, scroll, box, false, rowIdx, onUpFromFirst, focusFirst, onPickLocalFile, onSettingsChanged)
+            }
+
+            fun saveWebdavCfg(next: JSONObject, reloadIdx: Int = -1) {
+                scope.launch {
+                    CoreBridge.call("sync.webdavSaveConfig", next)
+                    if (reloadIdx >= 0) reload(reloadIdx)
+                }
+            }
+
+            fun formatSyncTs(tsMs: Long): String {
+                if (tsMs <= 0L) return activity.getString(R.string.sync_never)
+                return try {
+                    val fmt = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault())
+                    fmt.format(java.util.Date(tsMs))
+                } catch (_: Throwable) {
+                    tsMs.toString()
+                }
+            }
+
+            // ── Section: Family Profiles ─────────────────────────────
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.profiles_title),
+                subtitle = activity.getString(R.string.profiles_manage_title),
+                value = "${activeProfile?.name.orEmpty()} (${profiles.size})",
+                isFirst = true,
+                onUpFromFirst = onUpFromFirst,
+            ) {
+                ProfileDialogs.showProfileSwitcher(activity, scope, initialManage = true) {
+                    onSettingsChanged()
+                    reload(0)
+                }
+            }
+
+            lateinit var askRow: View
+            askRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.profiles_ask_on_start),
+                subtitle = activity.getString(R.string.profiles_ask_on_start_desc),
+                value = toggleIndicatorText(activity, askOnStart),
+                valueColorOverride = toggleIndicatorColor(askOnStart),
+                showChevron = false,
+            ) {
+                askOnStart = !askOnStart
+                setRowToggleState(activity, askRow, askOnStart)
+                scope.launch {
+                    CoreBridge.call("profiles.setAskOnStart", JSONObject().put("askOnStart", askOnStart))
+                }
+            }
+
+            // ── Section: WebDAV Cloud Sync ───────────────────────────
+            val wdUrl = wdCfg.optString("url", "").trim()
+            val wdUser = wdCfg.optString("username", "").trim()
+            val wdPass = wdCfg.optString("password", "")
+            var wdAuto = wdCfg.optBoolean("autoSync", false)
+            val lastSyncAt = if (wdCfg.isNull("lastSyncAt")) 0L else wdCfg.optLong("lastSyncAt", 0L)
+            val lastErr = if (wdCfg.isNull("lastError")) "" else wdCfg.optString("lastError", "").trim()
+
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_webdav_url),
+                subtitle = activity.getString(R.string.sync_section_webdav),
+                value = wdUrl.ifBlank { activity.getString(R.string.sync_webdav_creds_empty) },
+            ) {
+                FocusTrapDialog.showInput(
+                    activity,
+                    activity.getString(R.string.sync_webdav_url),
+                    wdUrl,
+                    activity.getString(R.string.sync_webdav_url_hint),
+                ) { nextUrl ->
+                    val clean = nextUrl.trim()
+                    wdCfg.put("url", clean)
+                    wdCfg.put("enabled", clean.isNotEmpty())
+                    saveWebdavCfg(wdCfg, reloadIdx = 2)
+                }
+            }
+
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_webdav_creds),
+                value = if (wdUser.isNotEmpty()) activity.getString(R.string.sync_webdav_creds_set, wdUser) else activity.getString(R.string.sync_webdav_creds_empty),
+            ) {
+                val t = ThemeEngine.tokens
+                FocusTrapDialog.showCustom(activity, activity.getString(R.string.sync_webdav_creds), widthDp = 460) { dlg, body ->
+                    val userLbl = TextView(activity).apply {
+                        text = activity.getString(R.string.sync_webdav_user)
+                        setTextColor(t.text2)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    }
+                    val userInput = android.widget.EditText(activity).apply {
+                        setText(wdUser)
+                        setTextColor(t.text)
+                        setHintTextColor(t.text3)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        background = ThemeEngine.buttonSelector(activity, primary = false)
+                        setPadding(dp(activity, 12), dp(activity, 9), dp(activity, 12), dp(activity, 9))
+                        isSingleLine = true
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                    }
+                    val passLbl = TextView(activity).apply {
+                        text = activity.getString(R.string.sync_webdav_pass)
+                        setTextColor(t.text2)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    }
+                    val passInput = android.widget.EditText(activity).apply {
+                        setText(wdPass)
+                        inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        setTextColor(t.text)
+                        setHintTextColor(t.text3)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        background = ThemeEngine.buttonSelector(activity, primary = false)
+                        setPadding(dp(activity, 12), dp(activity, 9), dp(activity, 12), dp(activity, 9))
+                        isSingleLine = true
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                    }
+                    val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                    val cancelBtn = FocusTrapDialog.makeButton(activity, activity.getString(R.string.common_cancel)).apply {
+                        gravity = Gravity.CENTER
+                        setOnClickListener { dlg.dismiss() }
+                    }
+                    val saveBtn = FocusTrapDialog.makeButton(activity, activity.getString(R.string.common_save), primary = true).apply {
+                        gravity = Gravity.CENTER
+                        setOnClickListener {
+                            wdCfg.put("username", userInput.text?.toString()?.trim().orEmpty())
+                            wdCfg.put("password", passInput.text?.toString().orEmpty())
+                            dlg.dismiss()
+                            saveWebdavCfg(wdCfg, reloadIdx = 3)
+                        }
+                    }
+                    btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(activity, 8) })
+                    btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    body.addView(userLbl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(activity, 4) })
+                    body.addView(userInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(activity, 10) })
+                    body.addView(passLbl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(activity, 4) })
+                    body.addView(passInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(activity, 12) })
+                    body.addView(btnRow)
+                    userInput
+                }
+            }
+
+            lateinit var autoRow: View
+            autoRow = addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_webdav_auto),
+                subtitle = activity.getString(R.string.sync_webdav_auto_desc),
+                value = toggleIndicatorText(activity, wdAuto),
+                valueColorOverride = toggleIndicatorColor(wdAuto),
+                showChevron = false,
+            ) {
+                wdAuto = !wdAuto
+                setRowToggleState(activity, autoRow, wdAuto)
+                wdCfg.put("autoSync", wdAuto)
+                if (wdUrl.isNotEmpty()) wdCfg.put("enabled", true)
+                saveWebdavCfg(wdCfg)
+            }
+
+            val syncSub = if (lastErr.isNotEmpty()) {
+                activity.getString(R.string.sync_webdav_fail, lastErr)
+            } else {
+                activity.getString(R.string.sync_last_at, formatSyncTs(lastSyncAt))
+            }
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_webdav_now),
+                subtitle = syncSub,
+                value = activity.getString(R.string.common_refresh),
+            ) {
+                Toast.makeText(activity, activity.getString(R.string.sync_webdav_running), Toast.LENGTH_SHORT).show()
+                scope.launch {
+                    val r = CoreBridge.call("sync.webdavRun")
+                    if (r.optBoolean("ok")) {
+                        val cnt = CoreBridge.optDataObject(r).optInt("syncedCount", 0)
+                        Toast.makeText(activity, activity.getString(R.string.sync_webdav_ok, cnt), Toast.LENGTH_LONG).show()
+                        onSettingsChanged()
+                    } else {
+                        val err = r.optString("error", activity.getString(R.string.common_error))
+                        FocusTrapDialog.showMessage(activity, activity.getString(R.string.common_error), activity.getString(R.string.sync_webdav_fail, err))
+                    }
+                    reload(5)
+                }
+            }
+
+            // ── Section: Local Transfer (webOS ↔ Android) ────────────
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_qr_btn),
+                value = "",
+                subtitle = activity.getString(R.string.sync_qr_desc),
+            ) {
+                ProfileDialogs.showPhoneProfilesQrDialog(activity, scope) {
+                    onSettingsChanged()
+                    reload(6)
+                }
+            }
+
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_export_zip),
+                value = "",
+                subtitle = activity.getString(R.string.sync_export_zip_desc),
+            ) {
+                scope.launch {
+                    val outPath = withContext(Dispatchers.IO) {
+                        val dlDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+                        val targetDir = if (dlDir != null && (dlDir.exists() || dlDir.mkdirs())) dlDir else activity.getExternalFilesDir(null) ?: activity.filesDir
+                        java.io.File(targetDir, "sergplayer-profiles.zip").absolutePath
+                    }
+                    val r = CoreBridge.call("sync.exportToFile", JSONObject().put("path", outPath))
+                    if (r.optBoolean("ok")) {
+                        FocusTrapDialog.showMessage(activity, activity.getString(R.string.sync_export_zip), activity.getString(R.string.sync_export_ok, outPath))
+                    } else {
+                        // Fallback to app-specific external dir if public Downloads is restricted by scoped storage
+                        val fallbackPath = java.io.File(activity.getExternalFilesDir(null) ?: activity.filesDir, "sergplayer-profiles.zip").absolutePath
+                        val r2 = CoreBridge.call("sync.exportToFile", JSONObject().put("path", fallbackPath))
+                        if (r2.optBoolean("ok")) {
+                            FocusTrapDialog.showMessage(activity, activity.getString(R.string.sync_export_zip), activity.getString(R.string.sync_export_ok, fallbackPath))
+                        } else {
+                            FocusTrapDialog.showMessage(activity, activity.getString(R.string.common_error), r2.optString("error", activity.getString(R.string.common_error)))
+                        }
+                    }
+                }
+            }
+
+            if (onPickLocalFile != null) {
+                addSettingRow(
+                    activity = activity,
+                    box = box,
+                    title = activity.getString(R.string.sync_import_file),
+                    value = "",
+                    subtitle = activity.getString(R.string.sync_import_file_desc),
+                ) {
+                    onPickLocalFile { uri ->
+                        scope.launch {
+                            val tmpFile = withContext(Dispatchers.IO) {
+                                val f = java.io.File(activity.cacheDir, "import_profiles_${System.currentTimeMillis()}.bin")
+                                activity.contentResolver.openInputStream(uri)?.use { inp ->
+                                    f.outputStream().use { out -> inp.copyTo(out) }
+                                } ?: return@withContext null
+                                f
+                            }
+                            if (tmpFile == null) {
+                                FocusTrapDialog.showMessage(activity, activity.getString(R.string.common_error), activity.getString(R.string.sync_import_fail, "cannot read file"))
+                                return@launch
+                            }
+                            val r = CoreBridge.call("sync.importFile", JSONObject().put("path", tmpFile.absolutePath))
+                            withContext(Dispatchers.IO) { tmpFile.delete() }
+                            if (r.optBoolean("ok")) {
+                                val merged = CoreBridge.optDataObject(r).optInt("mergedProfiles", 0)
+                                Toast.makeText(activity, activity.getString(R.string.sync_import_ok, merged, merged), Toast.LENGTH_LONG).show()
+                                onSettingsChanged()
+                                reload(8)
+                            } else {
+                                FocusTrapDialog.showMessage(activity, activity.getString(R.string.common_error), activity.getString(R.string.sync_import_fail, r.optString("error", "")))
+                            }
+                        }
+                    }
+                }
+            }
+
+            addSettingRow(
+                activity = activity,
+                box = box,
+                title = activity.getString(R.string.sync_import_url),
+                value = "",
+                subtitle = activity.getString(R.string.sync_section_local),
+            ) {
+                FocusTrapDialog.showInput(
+                    activity,
+                    activity.getString(R.string.sync_import_url),
+                    "",
+                    activity.getString(R.string.sync_import_url_hint),
+                ) { url ->
+                    val clean = url.trim()
+                    if (clean.isEmpty()) return@showInput
+                    scope.launch {
+                        val r = CoreBridge.call("sync.importUrl", JSONObject().put("url", clean))
+                        if (r.optBoolean("ok")) {
+                            val merged = CoreBridge.optDataObject(r).optInt("mergedProfiles", 0)
+                            Toast.makeText(activity, activity.getString(R.string.sync_import_ok, merged, merged), Toast.LENGTH_LONG).show()
+                            onSettingsChanged()
+                            reload(if (onPickLocalFile != null) 9 else 8)
+                        } else {
+                            FocusTrapDialog.showMessage(activity, activity.getString(R.string.common_error), activity.getString(R.string.sync_import_fail, r.optString("error", "")))
+                        }
+                    }
+                }
+            }
 
             if (focusRowIndex >= 0) {
                 restoreFocusAndScroll(scroll, box, focusRowIndex, savedScrollY)

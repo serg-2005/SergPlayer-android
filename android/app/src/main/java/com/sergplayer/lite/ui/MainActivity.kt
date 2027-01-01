@@ -83,6 +83,12 @@ class MainActivity : Activity() {
     private lateinit var dateTv: TextView
     private lateinit var clockTv: TextView
     private val topNavButtons = LinkedHashMap<String, LinearLayout>()
+    private lateinit var profileTopBtn: LinearLayout
+    private lateinit var profileTopDot: View
+    private lateinit var profileTopLabel: TextView
+    private var profilePromptShown = false
+    private var lastWebdavAutoSyncAtMs = 0L
+    private var webdavAutoSyncInFlight = false
 
     private var currentScreen = "home"
     private var currentSettingsTab = "root"
@@ -173,9 +179,18 @@ class MainActivity : Activity() {
         buildShell()
         loadAppSettings {
             applyThemeToShell()
+            scope.launch {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.sergplayer.lite.player.SkipPrefs.migrateLegacyToCoreOnce(this@MainActivity)
+                }
+            }
             fun proceedAfterTerms() {
+                refreshProfileTopButton()
                 if (handleDeepLinkIntent(intent)) {
-                    if (isFreshStart) AppUpdater.checkOnStartup(this, scope)
+                    if (isFreshStart) {
+                        AppUpdater.checkOnStartup(this, scope)
+                        maybeAutoSyncWebdav()
+                    }
                     return
                 }
                 val lastCat = if (isFreshStart && UiScaleHelper.isOpenLastCatalogEnabled(this)) {
@@ -199,6 +214,21 @@ class MainActivity : Activity() {
                 }
                 if (isFreshStart) {
                     AppUpdater.checkOnStartup(this, scope)
+                    maybeAutoSyncWebdav()
+                    if (!profilePromptShown) {
+                        scope.launch {
+                            val pr = CoreBridge.call("profiles.list")
+                            val pd = CoreBridge.optDataObject(pr)
+                            val ask = pd.optBoolean("askOnStart", false)
+                            val (_, list) = ProfileDialogs.parseProfilesResponse(pr)
+                            if (ask && list.size > 1 && !profilePromptShown && !isFinishing) {
+                                profilePromptShown = true
+                                ProfileDialogs.showProfileSwitcher(this@MainActivity, scope, initialManage = false) {
+                                    onProfileChanged()
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -290,6 +320,8 @@ class MainActivity : Activity() {
         clockHandler.removeCallbacks(clockTick)
         clockHandler.postDelayed(clockTick, 15_000L)
         scope.launch { refreshWatchProgress() }
+        refreshProfileTopButton()
+        maybeAutoSyncWebdav()
         AppUpdater.resumePendingInstallIfAllowed(this)
         AppUpdater.checkOnResumeIfStale(this, scope)
     }
@@ -497,7 +529,7 @@ class MainActivity : Activity() {
                     styleTopNavButton(v, hasFocus, v.isSelected)
                     if (!hasFocus) {
                         topBar.post {
-                            if (topNavButtons.values.none { it.hasFocus() }) {
+                            if (topNavButtons.values.none { it.hasFocus() } && !profileTopBtn.hasFocus()) {
                                 topBar.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                             }
                         }
@@ -508,7 +540,12 @@ class MainActivity : Activity() {
                         when (keyCode) {
                             KeyEvent.KEYCODE_DPAD_UP -> return@setOnKeyListener true
                             KeyEvent.KEYCODE_DPAD_LEFT -> if (idx == 0) return@setOnKeyListener true
-                            KeyEvent.KEYCODE_DPAD_RIGHT -> if (idx == topNavEntries.lastIndex) return@setOnKeyListener true
+                            KeyEvent.KEYCODE_DPAD_RIGHT -> if (idx == topNavEntries.lastIndex) {
+                                if (profileTopBtn.visibility == View.VISIBLE) {
+                                    profileTopBtn.requestFocus()
+                                }
+                                return@setOnKeyListener true
+                            }
                             KeyEvent.KEYCODE_DPAD_DOWN -> {
                                 topBar.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                                 focusContentFirst()
@@ -524,6 +561,69 @@ class MainActivity : Activity() {
                 if (idx < topNavEntries.lastIndex) marginEnd = dp(5)
             })
         }
+
+        profileTopDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(ThemeEngine.tokens.accent)
+            }
+        }
+        profileTopLabel = TextView(this).apply {
+            tag = UiIcons.LABEL_TAG
+            setTextColor(ThemeEngine.tokens.text2)
+            typeface = ThemeEngine.typeface(bold = true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(120)
+            includeFontPadding = false
+        }
+        profileTopBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ThemeEngine.topNavButtonSelector(this@MainActivity)
+            setPadding(dp(9), 0, dp(9), 0)
+            isFocusable = true
+            isFocusableInTouchMode = false
+            visibility = View.GONE
+            addView(profileTopDot, LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(6) })
+            addView(profileTopLabel)
+            setOnClickListener {
+                ProfileDialogs.showProfileSwitcher(this@MainActivity, scope, initialManage = false) {
+                    onProfileChanged()
+                }
+            }
+            setOnFocusChangeListener { v, hasFocus ->
+                styleTopNavButton(v, hasFocus, false)
+                if (!hasFocus) {
+                    topBar.post {
+                        if (topNavButtons.values.none { it.hasFocus() } && !profileTopBtn.hasFocus()) {
+                            topBar.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                        }
+                    }
+                }
+            }
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_RIGHT -> return@setOnKeyListener true
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            topNavButtons["search"]?.requestFocus()
+                            return@setOnKeyListener true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            topBar.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                            focusContentFirst()
+                            return@setOnKeyListener true
+                        }
+                    }
+                }
+                false
+            }
+        }
+        centerNavRow.addView(profileTopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+            marginStart = dp(8)
+        })
 
         fun vCenteredLp(w: Int = ViewGroup.LayoutParams.WRAP_CONTENT, h: Int = ViewGroup.LayoutParams.WRAP_CONTENT) =
             LinearLayout.LayoutParams(w, h).apply { gravity = Gravity.CENTER_VERTICAL }
@@ -614,6 +714,66 @@ class MainActivity : Activity() {
             btn.background = ThemeEngine.topNavButtonSelector(this)
             btn.isSelected = (id == activeNavId)
             styleTopNavButton(btn, btn.hasFocus(), btn.isSelected)
+        }
+        if (::profileTopBtn.isInitialized) {
+            profileTopBtn.background = ThemeEngine.topNavButtonSelector(this)
+            styleTopNavButton(profileTopBtn, profileTopBtn.hasFocus(), false)
+        }
+    }
+
+    private fun refreshProfileTopButton() {
+        if (!::profileTopBtn.isInitialized) return
+        scope.launch {
+            val resp = CoreBridge.call("profiles.list")
+            val (activeId, profiles) = ProfileDialogs.parseProfilesResponse(resp)
+            if (profiles.size > 1) {
+                val active = profiles.firstOrNull { it.id == activeId } ?: profiles.first()
+                profileTopLabel.text = active.name
+                profileTopDot.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(ProfileDialogs.parseColorSafe(active.color, ThemeEngine.tokens.accent))
+                }
+                profileTopBtn.visibility = View.VISIBLE
+            } else {
+                profileTopBtn.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun onProfileChanged() {
+        refreshProfileTopButton()
+        scope.launch { refreshWatchProgress() }
+        if (currentScreen == "settings") {
+            navigate("settings", currentSettingsTab)
+        } else {
+            navigate(currentScreen)
+        }
+    }
+
+    private fun maybeAutoSyncWebdav(force: Boolean = false) {
+        if (webdavAutoSyncInFlight) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastWebdavAutoSyncAtMs < 60_000L) return
+        scope.launch {
+            val cfg = CoreBridge.optDataObject(CoreBridge.call("sync.webdavGetConfig"))
+            val enabled = cfg.optBoolean("enabled", false)
+            val auto = cfg.optBoolean("autoSync", false)
+            val url = cfg.optString("url", "").trim()
+            if (!enabled || !auto || url.isEmpty()) return@launch
+            webdavAutoSyncInFlight = true
+            lastWebdavAutoSyncAtMs = System.currentTimeMillis()
+            try {
+                val res = CoreBridge.call("sync.webdavRun")
+                if (res.optBoolean("ok")) {
+                    refreshProfileTopButton()
+                    refreshWatchProgress()
+                    if (currentScreen == "home") {
+                        navigate("home")
+                    }
+                }
+            } finally {
+                webdavAutoSyncInFlight = false
+            }
         }
     }
 
@@ -2762,6 +2922,60 @@ class MainActivity : Activity() {
                 } else {
                     pendingExternalItem = item
                     pendingExternalHash = if (keepTorrent) "" else torrentHash
+                    // Persist watch context & clear new-episode badge for external players too.
+                    scope.launch {
+                        try {
+                            val itemObj = JSONObject(item.raw.toString())
+                            val payload = JSONObject()
+                                .put("item", itemObj)
+                                .put("positionMs", maxOf(resumeMs, 6_000L))
+                                .put("durationMs", durMs)
+                            val cUrl = origin?.cardUrl?.ifBlank { null } ?: item.cardUrl
+                            val pUrl = itemObj.optString("pageUrl", "")
+                            val tUrl = itemObj.optString("torrentUrl", "").ifBlank { if (torrentHash.isNotEmpty()) "magnet:?xt=urn:btih:$torrentHash" else "" }
+                            if (cUrl.isNotEmpty()) payload.put("cardUrl", cUrl)
+                            if (pUrl.isNotEmpty()) payload.put("pageUrl", pUrl)
+                            if (tUrl.isNotEmpty()) payload.put("torrentUrl", tUrl)
+                            CoreBridge.call("history.save", payload)
+
+                            val parsedEp = com.sergplayer.lite.player.SkipSegmentsEngine.parseEpisodeFromTitle(item.cleanTitle, 0)
+                                ?: com.sergplayer.lite.player.SkipSegmentsEngine.parseEpisodeFromTitle(item.name, 0)
+                            val rawCid = origin?.cardId?.ifBlank { null } ?: itemObj.optString("cardId", "")
+                            val cleanCid = rawCid.removePrefix("novinki:card:").removePrefix("card:novinki:").removePrefix("novinki:")
+                            val isSeries = parsedEp != null ||
+                                cleanCid.startsWith("series:", ignoreCase = true) ||
+                                itemObj.optString("catalogKind", "").contains("series", ignoreCase = true) ||
+                                itemObj.optString("kind", "").contains("series", ignoreCase = true)
+                            if (isSeries) {
+                                val sTitle = origin?.seriesTitle?.ifBlank { null }
+                                    ?: itemObj.optString("seriesTitle", "").ifBlank { cleanReleaseTitle(item.cleanTitle) }
+                                val sKey = if (cleanCid.isNotEmpty()) "card:$cleanCid" else normalizeSeriesKey(sTitle).ifBlank { key }
+                                val sNum = parsedEp?.season ?: itemObj.optInt("season", 0)
+                                val eNum = parsedEp?.episode ?: itemObj.optInt("episode", 0)
+                                val epTag = when {
+                                    sNum > 0 && eNum > 0 -> "s${sNum}e${eNum}"
+                                    eNum > 0 -> "e${eNum}"
+                                    else -> extractEpisodeTag(item.name).lowercase(Locale.US).ifBlank { item.id.ifBlank { item.name } }
+                                }
+                                val sp = JSONObject()
+                                    .put("seriesKey", sKey)
+                                    .put("cardId", cleanCid)
+                                    .put("title", sTitle)
+                                    .put("episodeTag", epTag)
+                                    .put("season", sNum)
+                                    .put("episode", eNum)
+                                    .put("totalEpisodes", 0)
+                                val kpId = origin?.kpId?.ifBlank { null } ?: item.kpId
+                                val imdbId = origin?.imdbId?.ifBlank { null } ?: item.imdbId
+                                val logo = origin?.poster?.ifBlank { null } ?: item.logo
+                                if (kpId.isNotEmpty()) sp.put("kpId", kpId)
+                                if (imdbId.isNotEmpty()) sp.put("imdbId", imdbId)
+                                if (tUrl.isNotEmpty()) sp.put("btih", tUrl)
+                                if (logo.isNotEmpty()) sp.put("logo", logo)
+                                CoreBridge.call("history.saveSeriesProgress", sp)
+                            }
+                        } catch (_: Throwable) {}
+                    }
                     ExternalPlayerLauncher.launch(
                         this@MainActivity, playerMode, finalUrl, item.cleanTitle, resumeMs, item.headersJson, item.subtitlesJson,
                     )
@@ -3035,6 +3249,7 @@ class MainActivity : Activity() {
                 Toast.LENGTH_SHORT,
             ).show()
             onDone(added)
+            maybeAutoSyncWebdav(force = false)
         }
     }
 
@@ -3054,7 +3269,7 @@ class MainActivity : Activity() {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             if (isDown) {
                 val cur = currentFocus
-                val inTopBar = cur != null && topNavButtons.values.any { it === cur }
+                val inTopBar = cur != null && (topNavButtons.values.any { it === cur } || (::profileTopBtn.isInitialized && cur === profileTopBtn))
                 if (inTopBar) focusContentFirst() else focusTopMenu()
             }
             return true
@@ -3062,7 +3277,7 @@ class MainActivity : Activity() {
 
         if (keyCode == KeyEvent.KEYCODE_DPAD_UP && isDown) {
             val cur = currentFocus
-            if (cur != null && !topNavButtons.values.any { it === cur }) {
+            if (cur != null && !topNavButtons.values.any { it === cur } && !(::profileTopBtn.isInitialized && cur === profileTopBtn)) {
                 var p: android.view.ViewParent? = cur as? android.view.ViewParent ?: cur.parent
                 while (p is View) {
                     if (p is ScrollView && p.canScrollVertically(-1)) {

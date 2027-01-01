@@ -5,10 +5,11 @@
 use crate::db::Database;
 use crate::js_runtime::{install_zip_parser, validate_user_parser_id};
 use crate::models::{SourceRecord, UserParserRecord, now_millis, now_unix};
+use crate::sync_v1;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -17,13 +18,16 @@ use axum::{
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 const MAX_PARSER_CODE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARSER_ZIP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYNC_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 struct PhoneState {
@@ -32,6 +36,7 @@ struct PhoneState {
     allowed_origin: String,
     port: u16,
     on_parser_changed: Arc<dyn Fn() + Send + Sync>,
+    import_count: Arc<AtomicU64>,
 }
 
 fn ct_eq_secret(provided: &[u8], expected: &[u8]) -> bool {
@@ -134,6 +139,7 @@ fn check_phone_auth(st: &PhoneState, headers: &HeaderMap) -> Result<(), (StatusC
 pub struct PhoneServerHandle {
     pub url: String,
     pub port: u16,
+    import_count: Arc<AtomicU64>,
     stop: Option<oneshot::Sender<()>>,
 }
 
@@ -172,12 +178,14 @@ impl PhoneServerManager {
         let allowed_origin = format!("http://{ip}:{port}");
         let url = format!("{allowed_origin}/?t={token}");
 
+        let import_count = Arc::new(AtomicU64::new(0));
         let state = PhoneState {
             db,
             token,
             allowed_origin,
             port,
             on_parser_changed,
+            import_count: Arc::clone(&import_count),
         };
         let app = Router::new()
             .route("/", get(index_page))
@@ -186,6 +194,8 @@ impl PhoneServerManager {
             .route("/api/playlist/delete", post(delete_playlist_api))
             .route("/api/parser", post(add_parser))
             .route("/api/parser-zip", post(add_parser_zip))
+            .route("/api/profiles-export.zip", get(export_profiles_zip_api))
+            .route("/api/profiles-import", post(import_profiles_api))
             .layer(middleware::from_fn(owasp_headers_middleware))
             .with_state(state);
 
@@ -205,6 +215,7 @@ impl PhoneServerManager {
             *guard = Some(PhoneServerHandle {
                 url: url.clone(),
                 port,
+                import_count,
                 stop: Some(tx),
             });
         }
@@ -221,6 +232,16 @@ impl PhoneServerManager {
 
     pub fn status_url(&self) -> Option<String> {
         self.active.lock().ok()?.as_ref().map(|h| h.url.clone())
+    }
+
+    pub fn status_info(&self) -> (Option<String>, u64) {
+        let Ok(guard) = self.active.lock() else {
+            return (None, 0);
+        };
+        match guard.as_ref() {
+            Some(h) => (Some(h.url.clone()), h.import_count.load(Ordering::Relaxed)),
+            None => (None, 0),
+        }
     }
 }
 
@@ -539,6 +560,87 @@ async fn add_parser(
     }
 }
 
+async fn export_profiles_zip_api(
+    State(st): State<PhoneState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let header_tok = headers.get("x-sp-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let query_tok = q.get("t").map(String::as_str).unwrap_or("");
+    let provided = if !header_tok.is_empty() { header_tok } else { query_tok };
+    if st.token.is_empty() || !ct_eq_secret(provided.as_bytes(), st.token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Unauthorized"})),
+        )
+            .into_response();
+    }
+    let db = st.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        sync_v1::encode_sync_zip(&sync_v1::export_all_profiles_archive(&db))
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/zip"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"sergplayer-profiles.zip\"",
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": "Failed to export profiles"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn import_profiles_api(
+    State(st): State<PhoneState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Err(err) = check_phone_auth(&st, &headers) {
+        return err;
+    }
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Empty payload"})),
+        );
+    }
+    if body.len() > MAX_SYNC_IMPORT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"ok": false, "error": "Archive exceeds 16 MiB limit"})),
+        );
+    }
+    let db = st.db.clone();
+    match tokio::task::spawn_blocking(move || sync_v1::import_sync_bytes(&db, &body)).await {
+        Ok(Ok(merged)) => {
+            st.import_count.fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "merged": merged})),
+            )
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": e})),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": "Failed to merge profiles"})),
+        ),
+    }
+}
+
 async fn local_ipv4() -> Option<String> {
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     sock.connect("8.8.8.8:80").await.ok()?;
@@ -562,6 +664,12 @@ button{margin-top:12px;width:100%;padding:12px;background:#2f7bf6;color:#fff;bor
 </head>
 <body>
 <h1>sergPlayer Lite</h1>
+<section id="profiles">
+<h2>Профили и синхронизация (webOS / Android)</h2>
+<button onclick="downloadProfiles()">Скачать архив профилей (.zip)</button>
+<label>Объединить из файла (.zip / .json)</label><input id="prFile" type="file" accept=".zip,.json">
+<button onclick="uploadProfiles()">Загрузить и объединить профили</button>
+</section>
 <section>
 <h2>Playlist (M3U / FXML / JSON / Xtream)</h2>
 <label>Name</label><input id="plName" placeholder="My IPTV">
@@ -585,6 +693,14 @@ button{margin-top:12px;width:100%;padding:12px;background:#2f7bf6;color:#fff;bor
 const SP_TOKEN=(new URLSearchParams(location.search)).get('t')||'';
 const msg=(t,ok)=>{const e=document.getElementById('msg');e.textContent=t;e.style.color=ok?'#4ade80':'#f87171'};
 function toggleXtream(){document.getElementById('xtBox').style.display=plType.value==='xtream'?'block':'none';}
+async function downloadProfiles(){
+  location.href='/api/profiles-export.zip?t='+encodeURIComponent(SP_TOKEN);
+}
+async function uploadProfiles(){
+  const f=prFile.files&&prFile.files[0]; if(!f){msg('Выберите файл .zip или .json',false);return;}
+  const r=await fetch('/api/profiles-import',{method:'POST',headers:{'X-SP-Token':SP_TOKEN},body:await f.arrayBuffer()});
+  const d=await r.json(); msg(d.ok?'Объединено профилей: '+d.merged:'Ошибка: '+d.error,d.ok);
+}
 async function sendPlaylist(){
   const r=await fetch('/api/playlist',{method:'POST',headers:{'Content-Type':'application/json','X-SP-Token':SP_TOKEN},body:JSON.stringify({name:plName.value,url:plUrl.value,type:plType.value,epgUrl:plEpg.value,username:xtUser.value,password:xtPass.value})});
   const d=await r.json(); msg(d.ok?'OK!':'Error: '+d.error,d.ok);

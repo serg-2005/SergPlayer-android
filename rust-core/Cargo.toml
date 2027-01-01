@@ -1,6 +1,6 @@
 [package]
 name = "sergcore"
-version = "1.1.3"
+version = "1.1.4"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -15,8 +15,8 @@ full = []
 clean = []
 
 [dependencies]
-# Seedpipe embedded torrent engine (lean: no web-ui, api-docs, lampa, dlna, persist-redb)
-seedpipe-engine = { path = "../third_party/seedpipe/crates/engine" }
+# Seedpipe embedded torrent engine (lean: no web-ui, api-docs, lampa, dlna, persist-redb; mse enabled for encrypted peers & ISP DPI bypass)
+seedpipe-engine = { path = "../third_party/seedpipe/crates/engine", features = ["mse"] }
 seedpipe-httpd = { path = "../third_party/seedpipe/crates/httpd", default-features = false }
 seedpipe-types = { path = "../third_party/seedpipe/crates/types" }
 seedpipe-wire = { path = "../third_party/seedpipe/crates/wire" }
@@ -54,7 +54,7 @@ rquickjs = { version = "0.8", features = ["classes", "array-buffer", "futures", 
 
 # Utilities
 thiserror = "2.0.21"
-tracing = "0.1.44"
+tracing = { version = "0.1.44", features = ["log"] }
 
 # Android JNI bridge
 [target.'cfg(target_os = "android")'.dependencies]

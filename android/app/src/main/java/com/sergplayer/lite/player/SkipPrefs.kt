@@ -1,6 +1,7 @@
 package com.sergplayer.lite.player
 
 import android.content.Context
+import com.sergplayer.lite.CoreBridge
 import org.json.JSONObject
 
 data class ManualIntroRange(
@@ -32,6 +33,7 @@ object SkipPrefs {
     private const val KEY_SEASON_PREMIERE_3X = "skipSeasonPremiere3x"
     private const val KEY_MIN_INTRO_SEC = "skipMinIntroSec"
     private const val KEY_SERIES_MANUAL_INTROS = "seriesManualIntroMap"
+    private const val KEY_LEGACY_MIGRATED_TO_CORE = "skipLegacyMigratedToCore"
 
     const val MIN_MANUAL_INTRO_LEN_SEC = 5
     const val MAX_MANUAL_INTRO_LEN_SEC = 300
@@ -97,21 +99,68 @@ object SkipPrefs {
             .apply()
     }
 
+    fun normalizeSkipKey(seriesKey: String): String {
+        val k = seriesKey.trim()
+        return when {
+            k.startsWith("card:novinki:", ignoreCase = true) -> "card:" + k.substring("card:novinki:".length)
+            k.startsWith("novinki:", ignoreCase = true) -> "card:" + k.substring("novinki:".length)
+            else -> k
+        }
+    }
+
+    /**
+     * One-time migration of legacy SharedPreferences manual skip intervals into Rust SQLite
+     * so they belong to the active profile and sync across webOS & Android.
+     */
+    fun migrateLegacyToCoreOnce(ctx: Context) {
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_LEGACY_MIGRATED_TO_CORE, false)) return
+        val raw = prefs.getString(KEY_SERIES_MANUAL_INTROS, null).orEmpty()
+        if (raw.isBlank()) {
+            prefs.edit().putBoolean(KEY_LEGACY_MIGRATED_TO_CORE, true).apply()
+            return
+        }
+        try {
+            val mapObj = JSONObject(raw)
+            val normalized = JSONObject()
+            val it = mapObj.keys()
+            while (it.hasNext()) {
+                val origKey = it.next()
+                val valObj = mapObj.opt(origKey)
+                if (origKey.isNotBlank() && valObj != null) {
+                    normalized.put(normalizeSkipKey(origKey), valObj)
+                }
+            }
+            val resp = CoreBridge.callSync("skipPrefs.importLegacy", JSONObject().put("rawJson", normalized.toString()))
+            if (resp.optBoolean("ok")) {
+                prefs.edit().putBoolean(KEY_LEGACY_MIGRATED_TO_CORE, true).apply()
+            }
+        } catch (_: Throwable) {}
+    }
+
     /**
      * Returns user-configured per-series manual intro & preview/recap intervals.
-     * Supports backwards compatibility with legacy single-range and integer formats.
+     * Prefers Rust SQLite (`skipPrefs.get`) for per-profile sync, falling back to SharedPreferences.
      */
     fun getSeriesSkipRanges(ctx: Context, seriesKey: String): ManualSeriesSkipRanges {
-        val key = seriesKey.trim()
+        val key = normalizeSkipKey(seriesKey)
         if (key.isEmpty()) return ManualSeriesSkipRanges()
+        try {
+            val resp = CoreBridge.callSync("skipPrefs.get", JSONObject().put("seriesKey", key))
+            if (resp.optBoolean("ok")) {
+                val data = CoreBridge.optDataObject(resp)
+                return if (data.length() > 0) parseSeriesEntry(data) else ManualSeriesSkipRanges()
+            }
+        } catch (_: Throwable) {}
         val raw = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_SERIES_MANUAL_INTROS, null)
             .orEmpty()
         if (raw.isBlank()) return ManualSeriesSkipRanges()
         return try {
             val root = JSONObject(raw)
-            if (!root.has(key) || root.isNull(key)) return ManualSeriesSkipRanges()
-            parseSeriesEntry(root.opt(key))
+            val lookup = if (root.has(key)) key else seriesKey.trim()
+            if (!root.has(lookup) || root.isNull(lookup)) return ManualSeriesSkipRanges()
+            parseSeriesEntry(root.opt(lookup))
         } catch (_: Throwable) {
             ManualSeriesSkipRanges()
         }
@@ -121,8 +170,19 @@ object SkipPrefs {
      * Saves (or removes when both ranges are null/invalid) per-series manual skip ranges.
      */
     fun setSeriesSkipRanges(ctx: Context, seriesKey: String, ranges: ManualSeriesSkipRanges) {
-        val key = seriesKey.trim()
+        val key = normalizeSkipKey(seriesKey)
         if (key.isEmpty()) return
+        val clean = ManualSeriesSkipRanges(
+            intro = ranges.intro?.takeIf { it.isValid() },
+            preview = ranges.preview?.takeIf { it.isValid() },
+        )
+        try {
+            val payload = JSONObject().put("seriesKey", key)
+            clean.intro?.let { payload.put("intro", JSONObject().put("startSec", it.startSec).put("endSec", it.endSec)) }
+            clean.preview?.let { payload.put("preview", JSONObject().put("startSec", it.startSec).put("endSec", it.endSec)) }
+            val resp = CoreBridge.callSync("skipPrefs.set", payload)
+            if (resp.optBoolean("ok")) return
+        } catch (_: Throwable) {}
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_SERIES_MANUAL_INTROS, null).orEmpty()
         val ordered = LinkedHashMap<String, ManualSeriesSkipRanges>()
@@ -140,10 +200,6 @@ object SkipPrefs {
             } catch (_: Throwable) {}
         }
         ordered.remove(key)
-        val clean = ManualSeriesSkipRanges(
-            intro = ranges.intro?.takeIf { it.isValid() },
-            preview = ranges.preview?.takeIf { it.isValid() },
-        )
         if (clean.hasAny) {
             ordered[key] = clean
         }
@@ -186,8 +242,8 @@ object SkipPrefs {
 
     private fun parseSingleRange(entry: Any?): ManualIntroRange? = when (entry) {
         is JSONObject -> {
-            val s = entry.optInt("start", -1)
-            val e = entry.optInt("end", -1)
+            val s = if (entry.has("startSec")) entry.optInt("startSec", -1) else entry.optInt("start", -1)
+            val e = if (entry.has("endSec")) entry.optInt("endSec", -1) else entry.optInt("end", -1)
             if (s >= 0 && e > s) ManualIntroRange(s, e) else null
         }
         else -> null

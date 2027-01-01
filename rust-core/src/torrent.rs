@@ -14,10 +14,13 @@ use axum::{
     routing::get,
 };
 use futures::StreamExt;
-use seedpipe_engine::{AddOptions, Engine, EngineConfig, Link};
+use seedpipe_engine::{
+    AddOptions, Engine, EngineConfig, Link, MetaStore, Restored, StoreError, TorrentRecord,
+};
 use seedpipe_wire::Id20;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,9 +32,77 @@ const VIDEO_EXTS: &[&str] = &[
 ];
 const SUB_EXTS: &[&str] = &[".srt", ".vtt", ".ass", ".ssa", ".sub"];
 
+/// Minimal `MetaStore` that persists ONLY the Seedpipe DHT routing table (`dht/nodes`, ~15 KiB)
+/// across app restarts so cold torrent startups find peers immediately without a 20–50 s DHT bootstrap.
+/// Torrents themselves remain ephemeral (`NoStore` semantics).
+struct DhtOnlyStore {
+    dht_path: PathBuf,
+}
+
+impl DhtOnlyStore {
+    fn new(cache_dir: PathBuf) -> Self {
+        Self {
+            dht_path: cache_dir.join("seedpipe_dht_nodes.bin"),
+        }
+    }
+}
+
+impl MetaStore for DhtOnlyStore {
+    fn load_all(&self) -> Result<Restored, StoreError> {
+        Ok(Restored::default())
+    }
+    fn load_info(&self, _: &Id20) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+    fn save_meta(&self, _: &TorrentRecord, _: &[u8]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn save_record(&self, _: &TorrentRecord) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn save_record_durable(&self, _: &TorrentRecord) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn remove(&self, _: &Id20) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn get_values(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        Ok(keys
+            .iter()
+            .map(|&k| {
+                if k == "dht/nodes" {
+                    std::fs::read(&self.dht_path)
+                        .ok()
+                        .filter(|b| !b.is_empty() && b.len() <= 256 * 1024)
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+    fn put_values(&self, values: &[(&str, &[u8])]) -> Result<(), StoreError> {
+        for &(k, v) in values {
+            if k == "dht/nodes" && !v.is_empty() && v.len() <= 256 * 1024 {
+                if let Some(parent) = self.dht_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = self.dht_path.with_extension("tmp");
+                if std::fs::write(&tmp, v).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.dht_path);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
 pub struct SeedpipeController {
     total_ram_mb: u64,
     is_low_ram: bool,
+    cache_dir: PathBuf,
     net: NetClient,
     start_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<Option<RunningSeedpipe>>>,
@@ -69,10 +140,11 @@ fn ct_eq_relay_token(provided: &[u8], expected: &[u8]) -> bool {
 }
 
 impl SeedpipeController {
-    pub fn new(total_ram_mb: u64, is_low_ram: bool, net: NetClient) -> Self {
+    pub fn new(total_ram_mb: u64, is_low_ram: bool, cache_dir: PathBuf, net: NetClient) -> Self {
         Self {
             total_ram_mb,
             is_low_ram,
+            cache_dir,
             net,
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(None)),
@@ -150,16 +222,22 @@ impl SeedpipeController {
         let mut cfg = EngineConfig::tv();
         cfg.cache_bytes = cache_bytes;
         cfg.peer_target = peer_target;
+        cfg.dial_concurrency = peer_target.min(24);
         cfg.hash_threads = Some(1);
-        // Disable aggressive cache burst on 1 GB TV boxes so LMK never kills the player.
-        cfg.cache_burst_bytes = if self.is_low_ram || self.total_ram_mb <= 1280 {
-            0
+        // Disable aggressive cache burst on 1 GB TV boxes so LMK never kills the player;
+        // on 2+ GB devices allow a bounded 32 MiB burst for faster cold start & seeks
+        // (cleared immediately on trim_memory).
+        if self.is_low_ram || self.total_ram_mb <= 1280 {
+            cfg.cache_burst_bytes = 0;
+            cfg.burst_allowance = 0;
         } else {
-            32 << 20
-        };
-        cfg.burst_allowance = 0;
+            let burst = 32u64 << 20;
+            cfg.cache_burst_bytes = cache_bytes.saturating_add(burst);
+            cfg.burst_allowance = burst;
+        }
 
-        let engine = Engine::start(cfg).await;
+        let dht_store = Arc::new(DhtOnlyStore::new(self.cache_dir.clone()));
+        let engine = Engine::start_with_store(cfg, dht_store).await;
 
         let mut bound = None;
         for port in 7373u16..=7380 {

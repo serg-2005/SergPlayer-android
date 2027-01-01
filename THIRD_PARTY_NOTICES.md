@@ -2,7 +2,7 @@
 
 `sergPlayer` incorporates the following open-source projects:
 
-- **Seedpipe** (`v1.7.0`) — [https://github.com/lieranderl/seedpipe](https://github.com/lieranderl/seedpipe) — Apache License 2.0
+- **Seedpipe** (`v1.10.1`) — [https://github.com/lieranderl/seedpipe](https://github.com/lieranderl/seedpipe) — Apache License 2.0
   - `LICENSE`: [SEEDPIPE_LICENSE.txt](android/app/src/main/assets/licenses/SEEDPIPE_LICENSE.txt)
   - `NOTICE`: [SEEDPIPE_NOTICE.txt](android/app/src/main/assets/licenses/SEEDPIPE_NOTICE.txt)
   - Third-party Rust crate notices: [SEEDPIPE_THIRD_PARTY_LICENSES.txt](android/app/src/main/assets/licenses/SEEDPIPE_THIRD_PARTY_LICENSES.txt)

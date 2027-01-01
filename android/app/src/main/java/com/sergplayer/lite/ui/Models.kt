@@ -245,6 +245,24 @@ private val EP_TAG_EXTRACT_RE = Regex(
     """(?i)\bS(\d{1,2})[\s._\-]*E(\d{1,4})\b|\b(\d{1,2})\s*[xх]\s*(\d{1,4})\b|(?:серия|эпизод|episode)\s*\.?\s*(\d{1,4})|\b(\d{1,4})\s*(?:серия|серии)\b"""
 )
 private val GENERIC_WATCH_TITLE_RE = Regex("""(?i)^(?:смотреть|watch|play|video|stream|file|файл|торрент|torrent|серия\s*\d*|эпизод\s*\d*|сезон\s*\d*|\d+)$""")
+private val RELEASE_YEAR_TAIL_RE = Regex("""[\s._(\[-]+(?:19[5-9]\d|20[0-3]\d)(?:[\s._)\]-]+.*|$)""")
+private val RELEASE_TECH_TAIL_RE = Regex(
+    """(?i)(?:^|[\s._(\[-])(?:2160p|1080p|1080i|720p|576p|480p|4k|uhd|fhd|web[\s._-]?dl|web[\s._-]?rip|bd[\s._-]?rip|bd[\s._-]?remux|blu[\s._-]?ray|hdtv|remux|hdr10\+?|hdr|dv|dovi|dolby[\s._-]?vision|hevc|h[\s._-]?264|h[\s._-]?265|x264|x265|av1|ddp?[\s._-]?5[\s._-]?1|dd5[\s._-]?1|ac3|aac|dts|atmos|truehd|nf|amzn|atvp|hmax|dsnp|rus|eng|sub|dub|multi)\b.*$"""
+)
+
+/** Cleans raw torrent/file release names (e.g. `Mission.Cross.2.2026.1080p.WEB-DL.mkv`) for UI display. */
+fun cleanReleaseTitle(raw: String): String {
+    var s = raw.trim()
+        .replace(VIDEO_EXT_RE, "")
+        .replace(Regex("""^\s*(?:\[[^\]]*\]\s*)+"""), "")
+    val slashIdx = s.indexOf(" / ")
+    if (slashIdx >= 2) s = s.substring(0, slashIdx)
+    s = s.replace(EP_SUFFIX_RE, "")
+    s = s.replace(RELEASE_TECH_TAIL_RE, "")
+    s = s.replace(RELEASE_YEAR_TAIL_RE, "")
+    s = s.replace('.', ' ').replace('_', ' ').replace(Regex("""\s+"""), " ").trim(' ', '-', '·', '|', '/')
+    return s.ifBlank { raw.trim().replace(VIDEO_EXT_RE, "").trim() }
+}
 
 /** Strips file extensions, bracket tags, and episode suffixes (`S01E02`, `2 сезон 5 серия`) to obtain a clean series title. */
 fun stripEpisodeSuffix(raw: String): String {
@@ -356,7 +374,12 @@ fun groupWatchedHistory(histArr: JSONArray, skipShort: Boolean = false): Grouped
             if (sk.isNotEmpty()) progMap["name:$sk"] = maxOf(progMap["name:$sk"] ?: 0f, frac)
         }
 
-        val btih = BTIH_RE.find(tUrl.ifBlank { itObj.optString("url", "") })?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
+        val btihSource = try {
+            java.net.URLDecoder.decode(tUrl.ifBlank { itObj.optString("url", "") }, "UTF-8")
+        } catch (_: Throwable) {
+            tUrl.ifBlank { itObj.optString("url", "") }
+        }
+        val btih = BTIH_RE.find(btihSource)?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
         val titleKey = normalizeSeriesKey(sTitle.ifBlank { rawName })
 
         val primaryKeys = buildList {
@@ -415,9 +438,9 @@ fun groupWatchedHistory(histArr: JSONArray, skipShort: Boolean = false): Grouped
         val origName = obj.optString("name", "").ifBlank { obj.optString("title", "") }
         val isSeriesCard = g.episodeCount > 1 || g.bestSeriesTitle.isNotEmpty() || g.lastEpTag.isNotEmpty()
         val displayTitle = if (isSeriesCard) {
-            g.bestSeriesTitle.ifBlank { stripEpisodeSuffix(origName) }.ifBlank { origName }
+            g.bestSeriesTitle.ifBlank { cleanReleaseTitle(origName) }.ifBlank { stripEpisodeSuffix(origName) }.ifBlank { origName }
         } else {
-            origName
+            cleanReleaseTitle(origName).ifBlank { origName }
         }
         obj.put("name", displayTitle)
         if (g.bestLogo.isNotEmpty()) obj.put("logo", g.bestLogo)
@@ -510,13 +533,14 @@ data class UiCardOrigin(
     val year: String = "",
 )
 
-private val BTIH_RE = Regex("""btih:([a-f0-9]{32,40})""", RegexOption.IGNORE_CASE)
+private val BTIH_RE = Regex("""btih(?::|%3a)([a-z0-9]{32,40})""", RegexOption.IGNORE_CASE)
 
 fun itemDedupeKey(item: UiMediaItem): String {
-    val u = item.url.trim()
-    val m = BTIH_RE.find(u)
+    val rawU = item.url.trim()
+    val decoded = try { java.net.URLDecoder.decode(rawU, "UTF-8") } catch (_: Throwable) { rawU }
+    val m = BTIH_RE.find(decoded)
     if (m != null) return "btih:${m.groupValues[1].lowercase(Locale.US)}"
-    return "url:${u.lowercase(Locale.US)}"
+    return "url:${rawU.lowercase(Locale.US)}"
 }
 
 private val DATE_DMY_RE = Regex("""\b(\d{2})\.(\d{2})\.(\d{4})\b""")

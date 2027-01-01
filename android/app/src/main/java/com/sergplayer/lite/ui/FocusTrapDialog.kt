@@ -29,7 +29,13 @@ import com.sergplayer.lite.R
  */
 object FocusTrapDialog {
 
-    data class Option(val value: String, val label: String)
+    data class Option(
+        val value: String,
+        val label: String,
+        val subtitle: String = "",
+        val badge: String = "",
+        val chips: List<String> = emptyList(),
+    )
 
     fun dp(ctx: Context, v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), ctx.resources.displayMetrics).toInt()
@@ -222,22 +228,165 @@ object FocusTrapDialog {
         onSelect: (Option) -> Unit,
     ): Dialog {
         val (dialog, _, body) = buildShell(activity, title)
+        val t = ThemeEngine.tokens
         var initialFocus: View? = null
+        val hasRichRows = options.any { it.badge.isNotEmpty() || it.subtitle.isNotEmpty() || it.chips.isNotEmpty() }
         for (opt in options) {
             val isSel = opt.value == selectedValue
-            val btn = makeButton(activity, if (isSel) "✓  ${opt.label}" else opt.label).apply {
-                isSelected = isSel
-                setTextColor(ThemeEngine.focusedTextColor(false, isSel))
-                setOnClickListener {
+            val rowView: View = if (hasRichRows) {
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = ThemeEngine.buttonSelector(activity, primary = false)
+                    setPadding(dp(activity, 12), dp(activity, 9), dp(activity, 12), dp(activity, 9))
+                    isFocusable = true
+                    isFocusableInTouchMode = false
+                    isSelected = isSel
+                }
+                val badgeView = if (opt.badge.isNotEmpty()) {
+                    TextView(activity).apply {
+                        text = opt.badge
+                        setTextColor(t.text2)
+                        typeface = ThemeEngine.typeface(bold = true)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        gravity = Gravity.CENTER
+                        minimumWidth = dp(activity, 30)
+                        setPadding(dp(activity, 6), dp(activity, 3), dp(activity, 6), dp(activity, 3))
+                        background = GradientDrawable().apply {
+                            setColor(Color.argb(30, 255, 255, 255))
+                            setStroke(dp(activity, 1).coerceAtLeast(1), Color.argb(55, 255, 255, 255))
+                            cornerRadius = dp(activity, 5).toFloat()
+                        }
+                    }
+                } else null
+                badgeView?.let {
+                    row.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(activity, 10)
+                    })
+                }
+                val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                val titleTv = TextView(activity).apply {
+                    text = opt.label
+                    setTextColor(ThemeEngine.focusedTextColor(false, isSel))
+                    typeface = ThemeEngine.typeface(bold = true)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                col.addView(titleTv)
+                val chipViews = mutableListOf<TextView>()
+                var subTv: TextView? = null
+                if (opt.subtitle.isNotEmpty() || opt.chips.isNotEmpty()) {
+                    val metaRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    if (opt.subtitle.isNotEmpty()) {
+                        subTv = TextView(activity).apply {
+                            text = opt.subtitle
+                            setTextColor(t.text3)
+                            typeface = ThemeEngine.typeface()
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        }
+                        metaRow.addView(subTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(activity, 6)
+                        })
+                    }
+                    for (chipText in opt.chips) {
+                        val chipTv = TextView(activity).apply {
+                            text = chipText
+                            setTextColor(t.text2)
+                            typeface = ThemeEngine.typeface(bold = true)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                            setPadding(dp(activity, 5), dp(activity, 1), dp(activity, 5), dp(activity, 1))
+                            background = GradientDrawable().apply {
+                                setColor(Color.argb(22, 255, 255, 255))
+                                setStroke(dp(activity, 1).coerceAtLeast(1), Color.argb(65, 255, 255, 255))
+                                cornerRadius = dp(activity, 4).toFloat()
+                            }
+                        }
+                        chipViews.add(chipTv)
+                        metaRow.addView(chipTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(activity, 5)
+                        })
+                    }
+                    col.addView(metaRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(activity, 2)
+                    })
+                }
+                row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val checkTv = if (isSel) {
+                    TextView(activity).apply {
+                        text = "✓"
+                        setTextColor(t.accent)
+                        typeface = ThemeEngine.typeface(bold = true)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                        setPadding(dp(activity, 8), 0, 0, 0)
+                    }
+                } else null
+                checkTv?.let { row.addView(it) }
+
+                fun updateRowColors(hasFocus: Boolean) {
+                    val fg = ThemeEngine.focusedTextColor(hasFocus, isSel)
+                    titleTv.setTextColor(fg)
+                    if (hasFocus) {
+                        val subFg = Color.argb(200, Color.red(fg), Color.green(fg), Color.blue(fg))
+                        subTv?.setTextColor(subFg)
+                        badgeView?.setTextColor(fg)
+                        badgeView?.background = GradientDrawable().apply {
+                            setColor(Color.argb(24, Color.red(fg), Color.green(fg), Color.blue(fg)))
+                            setStroke(dp(activity, 1).coerceAtLeast(1), Color.argb(70, Color.red(fg), Color.green(fg), Color.blue(fg)))
+                            cornerRadius = dp(activity, 5).toFloat()
+                        }
+                        for (c in chipViews) {
+                            c.setTextColor(fg)
+                            c.background = GradientDrawable().apply {
+                                setColor(Color.argb(20, Color.red(fg), Color.green(fg), Color.blue(fg)))
+                                setStroke(dp(activity, 1).coerceAtLeast(1), Color.argb(70, Color.red(fg), Color.green(fg), Color.blue(fg)))
+                                cornerRadius = dp(activity, 4).toFloat()
+                            }
+                        }
+                        checkTv?.setTextColor(t.accent)
+                    } else {
+                        subTv?.setTextColor(t.text3)
+                        badgeView?.setTextColor(t.text2)
+                        badgeView?.background = GradientDrawable().apply {
+                            setColor(Color.argb(30, 255, 255, 255))
+                            setStroke(dp(activity, 1).coerceAtLeast(1), Color.argb(55, 255, 255, 255))
+                            cornerRadius = dp(activity, 5).toFloat()
+                        }
+                        for (c in chipViews) {
+                            c.setTextColor(t.text2)
+                            c.background = GradientDrawable().apply {
+                                setColor(Color.argb(22, 255, 255, 255))
+                                setStroke(dp(activity, 1).coerceAtLeast(1), Color.argb(65, 255, 255, 255))
+                                cornerRadius = dp(activity, 4).toFloat()
+                            }
+                        }
+                        checkTv?.setTextColor(t.accent)
+                    }
+                }
+                row.setOnFocusChangeListener { _, hasFocus -> updateRowColors(hasFocus) }
+                row.setOnClickListener {
                     dialog.dismiss()
                     onSelect(opt)
                 }
+                row
+            } else {
+                makeButton(activity, if (isSel) "✓  ${opt.label}" else opt.label).apply {
+                    isSelected = isSel
+                    setTextColor(ThemeEngine.focusedTextColor(false, isSel))
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onSelect(opt)
+                    }
+                }
             }
-            body.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            body.addView(rowView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(activity, 6)
             })
             if (initialFocus == null || isSel) {
-                initialFocus = btn
+                initialFocus = rowView
             }
         }
         val close = makeButton(activity, activity.getString(R.string.common_cancel)).apply {

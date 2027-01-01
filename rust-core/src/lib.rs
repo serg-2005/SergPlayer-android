@@ -10,7 +10,9 @@ pub mod models;
 pub mod net;
 pub mod phone_server;
 pub mod playlists;
+pub mod sync_v1;
 pub mod torrent;
+pub mod watch_identity;
 
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
@@ -83,7 +85,7 @@ impl AppCore {
             edge.clone(),
             rt.handle().clone(),
         ));
-        let torrent = SeedpipeController::new(total_ram_mb, is_low_ram, net.clone());
+        let torrent = SeedpipeController::new(total_ram_mb, is_low_ram, PathBuf::from(cache_dir), net.clone());
         torrent.set_config(settings.seedpipe_cache_mb, settings.seedpipe_max_peers);
         let phone = PhoneServerManager::new();
 
@@ -656,18 +658,190 @@ impl AppCore {
             "history.saveSeriesProgress" => {
                 let series_key = str_field(&p, "seriesKey").unwrap_or("");
                 let card_id = str_field(&p, "cardId").filter(|s| !s.is_empty());
+                let kp_id = str_field(&p, "kpId").filter(|s| !s.is_empty());
+                let imdb_id = str_field(&p, "imdbId").filter(|s| !s.is_empty());
+                let btih = str_field(&p, "btih").filter(|s| !s.is_empty());
                 let title = str_field(&p, "title").unwrap_or("");
+                let logo = str_field(&p, "logo").filter(|s| !s.is_empty());
                 let episode_tag = str_field(&p, "episodeTag").unwrap_or("");
                 let season = p.get("season").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
                 let episode = p.get("episode").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
                 let total = p.get("totalEpisodes").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
-                if !series_key.is_empty() {
-                    self.db.save_series_progress(series_key, card_id, title, episode_tag, season, episode, total)?;
+                if !series_key.is_empty() || card_id.is_some() || !title.is_empty() {
+                    self.db.save_series_progress_ext(
+                        series_key, card_id, kp_id, imdb_id, btih, title, logo, episode_tag, season, episode, total,
+                    )?;
                 }
                 Ok(json!(true))
             }
             "history.listSeriesProgress" => {
                 serde_json::to_value(self.db.list_series_progress()).map_err(|e| e.to_string())
+            }
+
+            // ── Family Profiles ─────────────────────────────────────
+            "profiles.list" => Ok(json!({
+                "activeId": self.db.active_profile_id(),
+                "askOnStart": self.db.ask_profile_on_start(),
+                "profiles": self.db.list_profiles_active(),
+            })),
+            "profiles.create" => {
+                let name = str_field(&p, "name").unwrap_or("Профиль");
+                let color = str_field(&p, "color");
+                let kids = p.get("kids").and_then(|v| v.as_bool()).unwrap_or(false);
+                let pin = str_field(&p, "pin");
+                let created = self.db.create_profile(name, color, kids, pin)?;
+                serde_json::to_value(created).map_err(|e| e.to_string())
+            }
+            "profiles.update" => {
+                let id = str_field(&p, "id").unwrap_or("");
+                let name = str_field(&p, "name");
+                let color = str_field(&p, "color");
+                let kids = p.get("kids").and_then(|v| v.as_bool());
+                let pin_patch = if p.get("pin").is_some() {
+                    Some(p.get("pin").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                } else {
+                    None
+                };
+                let updated = self.db.update_profile(id, name, color, kids, pin_patch)?;
+                serde_json::to_value(updated).map_err(|e| e.to_string())
+            }
+            "profiles.delete" => {
+                let id = str_field(&p, "id").unwrap_or("");
+                let active_id = self.db.delete_profile(id)?;
+                Ok(json!({ "activeId": active_id }))
+            }
+            "profiles.switch" => {
+                let id = str_field(&p, "id").unwrap_or("");
+                let profile = self.db.switch_profile(id)?;
+                Ok(json!({ "activeId": profile.id, "profile": profile }))
+            }
+            "profiles.setAskOnStart" => {
+                let ask = p.get("askOnStart").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.db.set_ask_profile_on_start(ask)?;
+                Ok(json!(true))
+            }
+
+            // ── Per-Profile Skip Ranges & Track Preferences ─────────
+            "skipPrefs.get" => {
+                let sk = str_field(&p, "seriesKey").unwrap_or("");
+                match self.db.get_skip_ranges(sk) {
+                    Some(entry) => serde_json::to_value(entry).map_err(|e| e.to_string()),
+                    None => Ok(json!({})),
+                }
+            }
+            "skipPrefs.set" => {
+                let sk = str_field(&p, "seriesKey").unwrap_or("");
+                let intro: Option<crate::models::ManualSkipRange> = p
+                    .get("intro")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let preview: Option<crate::models::ManualSkipRange> = p
+                    .get("preview")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                self.db.set_skip_ranges(sk, intro, preview)?;
+                Ok(json!(true))
+            }
+            "skipPrefs.importLegacy" => {
+                let raw = str_field(&p, "rawJson").unwrap_or("{}");
+                self.db.import_legacy_skip_prefs(raw)?;
+                Ok(json!(true))
+            }
+            "trackPrefs.get" => {
+                let sk = str_field(&p, "seriesKey").unwrap_or("");
+                match self.db.get_track_pref(sk) {
+                    Some(entry) => serde_json::to_value(entry).map_err(|e| e.to_string()),
+                    None => Ok(Value::Null),
+                }
+            }
+            "trackPrefs.set" => {
+                let sk = str_field(&p, "seriesKey").unwrap_or("");
+                let audio: Option<crate::models::SavedAudioPref> = p
+                    .get("audio")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let subtitle: Option<crate::models::SavedSubtitlePref> = p
+                    .get("subtitle")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let pref = crate::models::SeriesTrackPref {
+                    audio,
+                    subtitle,
+                    updated_at: now_millis(),
+                };
+                self.db.set_track_pref(sk, &pref)?;
+                Ok(json!(true))
+            }
+
+            // ── Cross-Platform Sync (`sergplayer-sync-v1` / WebDAV) ─
+            "sync.exportZipBase64" => {
+                let archive = sync_v1::export_all_profiles_archive(&self.db);
+                let count = archive.profiles.len();
+                let b64 = sync_v1::encode_sync_zip_base64(&archive)?;
+                Ok(json!({
+                    "fileName": "sergplayer-profiles.zip",
+                    "base64": b64,
+                    "profilesCount": count,
+                }))
+            }
+            "sync.exportToFile" => {
+                let path = str_field(&p, "path").unwrap_or("").trim();
+                if path.is_empty() {
+                    return Err("Путь файла пустой".into());
+                }
+                let archive = sync_v1::export_all_profiles_archive(&self.db);
+                let count = archive.profiles.len();
+                let bytes = sync_v1::encode_sync_zip(&archive)?;
+                let len = bytes.len();
+                std::fs::write(path, &bytes).map_err(|e| format!("write zip: {e}"))?;
+                Ok(json!({ "profilesCount": count, "bytes": len }))
+            }
+            "sync.importFile" => {
+                let path = str_field(&p, "path").unwrap_or("").trim();
+                if path.is_empty() {
+                    return Err("Путь файла пустой".into());
+                }
+                let bytes = std::fs::read(path).map_err(|e| format!("read sync file: {e}"))?;
+                let merged = sync_v1::import_sync_bytes(&self.db, &bytes)?;
+                Ok(json!({ "mergedProfiles": merged }))
+            }
+            "sync.importUrl" => {
+                let url = str_field(&p, "url").unwrap_or("").trim().to_string();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err("Укажите корректный http/https URL".into());
+                }
+                let opts = HttpFetchOptions {
+                    timeout_ms: Some(20_000),
+                    max_bytes: Some(16 * 1024 * 1024),
+                    skip_mirrors: true,
+                    ..Default::default()
+                };
+                let bytes = self.rt.block_on(self.net.fetch_bytes_raw(&url, &opts))?;
+                let merged = sync_v1::import_sync_bytes(&self.db, &bytes)?;
+                Ok(json!({ "mergedProfiles": merged }))
+            }
+            "sync.importBase64" => {
+                use base64::Engine as _;
+                let b64 = str_field(&p, "base64").unwrap_or("");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| format!("base64 decode: {e}"))?;
+                let merged = sync_v1::import_sync_bytes(&self.db, &bytes)?;
+                Ok(json!({ "mergedProfiles": merged }))
+            }
+            "sync.webdavGetConfig" => {
+                serde_json::to_value(sync_v1::get_webdav_config(&self.db)).map_err(|e| e.to_string())
+            }
+            "sync.webdavSaveConfig" => {
+                let cfg: crate::models::WebdavSyncConfig =
+                    serde_json::from_value(p).map_err(|e| format!("bad webdav config: {e}"))?;
+                sync_v1::save_webdav_config(&self.db, cfg)?;
+                Ok(json!(true))
+            }
+            "sync.webdavRun" => {
+                let client = self.net.plain_client();
+                let count = self.rt.block_on(sync_v1::sync_all_profiles_webdav(&self.db, &client))?;
+                Ok(json!({ "syncedCount": count }))
             }
             "searchHistory.list" => {
                 let limit = p.get("limit").and_then(|n| n.as_u64()).unwrap_or(30) as usize;
@@ -963,6 +1137,10 @@ impl AppCore {
                 self.phone.stop();
                 Ok(json!(true))
             }
+            "phone.status" => {
+                let (url, import_count) = self.phone.status_info();
+                Ok(json!({ "url": url, "importCount": import_count }))
+            }
 
             // ── Diagnostics ─────────────────────────────────────────
             "diag.info" => {
@@ -1093,6 +1271,7 @@ impl AppCore {
     }
 
     fn annotate_vitrine_payload(&self, val: &mut Value) {
+        self.db.sync_catalog_updates(val);
         let favs = self.db.favorite_matcher();
         let mark_item = |obj: &mut serde_json::Map<String, Value>| {
             let raw_id = obj.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();

@@ -6,8 +6,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
+const BUILTIN_EDGE_HOSTS: &[&str] = &[
+    "sp-edge-gw1.sp-edge-net.workers.dev",
+    "sp-edge-gw2.sp-edge-net.workers.dev",
+    "sp-edge-gw-se.vercel.app",
+    "sp-edge-gw-uk.vercel.app",
+    "sp-edge-gw-nf.netlify.app",
+    "sp-edge-gw-de.vercel.app",
+];
 
 static PUBLIC_DNS_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -370,6 +379,11 @@ impl EdgeProxyManager {
         }
 
         let cache_key = clean_host.to_ascii_lowercase();
+        // Hardcoded public Edge gateway hosts are statically trusted; avoid redundant pre-flight
+        // Bionic `getaddrinfo` lookups when Android `DnsManager` briefly flaps NetId.
+        if BUILTIN_EDGE_HOSTS.contains(&cache_key.as_str()) {
+            return Ok(());
+        }
         let now = Instant::now();
         if let Ok(cache) = public_dns_cache().lock()
             && let Some(&ts) = cache.get(&cache_key)
@@ -381,7 +395,8 @@ impl EdgeProxyManager {
         let port = parsed.port_or_known_default().unwrap_or(80);
         let mut last_dns_err = String::new();
         let mut resolved_addrs: Option<Vec<std::net::SocketAddr>> = None;
-        for attempt in 0..2u8 {
+        let retry_delays_ms = [250u64, 650u64];
+        for attempt in 0..3usize {
             match tokio::time::timeout(
                 Duration::from_secs(4),
                 tokio::net::lookup_host((clean_host, port)),
@@ -399,8 +414,8 @@ impl EdgeProxyManager {
                     last_dns_err = "DNS timeout".to_string();
                 }
             }
-            if attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
         }
 

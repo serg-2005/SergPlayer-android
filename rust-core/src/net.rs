@@ -306,6 +306,7 @@ impl NetClient {
                     }
                 }
             }
+            let mut all_dns_failed = !ordered.is_empty();
             for (i, gw) in ordered.iter().enumerate() {
                 let gw_url = EdgeProxyManager::build_proxy_url(
                     &gw.url,
@@ -325,8 +326,34 @@ impl NetClient {
                         return Ok(unwrap_edge_raw_envelope(r, target));
                     }
                     Err(e) => {
-                        self.edge.mark_failed(gw);
+                        if is_transient_dns_error(&e) {
+                            // Local Android DnsManager/NetId flap: do not put healthy gateways into 5-min cooldown.
+                            tokio::time::sleep(Duration::from_millis(550)).await;
+                        } else {
+                            all_dns_failed = false;
+                            self.edge.mark_failed(gw);
+                        }
                         last_err = format!("Edge {}: {e}", gw.name);
+                    }
+                }
+            }
+            if all_dns_failed {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                for gw in ordered.iter().take(2) {
+                    let gw_url = EdgeProxyManager::build_proxy_url(
+                        &gw.url,
+                        target,
+                        if opts.headers.is_empty() { None } else { Some(&opts.headers) },
+                        method,
+                        true,
+                    );
+                    let gw_key = gw.gateway_key.as_deref().unwrap_or(&edge_cfg.gateway_key);
+                    if let Ok(r) = self
+                        .do_single_fetch_raw(&gw_url, method, &gw_headers, opts.body.as_deref(), 8000, max_bytes, Some(gw_key), false, true)
+                        .await
+                    {
+                        self.edge.mark_success(gw);
+                        return Ok(unwrap_edge_raw_envelope(r, target));
                     }
                 }
             }
@@ -420,6 +447,7 @@ impl NetClient {
                     }
                 }
             }
+            let mut all_dns_failed = !ordered.is_empty();
             for (i, gw) in ordered.iter().enumerate() {
                 let gw_url = EdgeProxyManager::build_proxy_url(
                     &gw.url,
@@ -451,8 +479,43 @@ impl NetClient {
                         return Ok(b);
                     }
                     Err(e) => {
-                        self.edge.mark_failed(gw);
+                        if is_transient_dns_error(&e) {
+                            // Local Android DnsManager/NetId flap: do not put healthy gateways into 5-min cooldown.
+                            tokio::time::sleep(Duration::from_millis(550)).await;
+                        } else {
+                            all_dns_failed = false;
+                            self.edge.mark_failed(gw);
+                        }
                         last_err = format!("Edge {}: {e}", gw.name);
+                    }
+                }
+            }
+            if all_dns_failed {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                for gw in ordered.iter().take(2) {
+                    let gw_url = EdgeProxyManager::build_proxy_url(
+                        &gw.url,
+                        target,
+                        if opts.headers.is_empty() { None } else { Some(&opts.headers) },
+                        method,
+                        opts.with_cookies,
+                    );
+                    let gw_key = gw.gateway_key.as_deref().unwrap_or(&edge_cfg.gateway_key);
+                    if let Ok(b) = self
+                        .do_single_fetch(
+                            &gw_url,
+                            method,
+                            &gw_headers,
+                            opts.body.as_deref(),
+                            8000,
+                            max_bytes,
+                            Some(gw_key),
+                            true,
+                        )
+                        .await
+                    {
+                        self.edge.mark_success(gw);
+                        return Ok(b);
                     }
                 }
             }
@@ -911,6 +974,18 @@ impl NetClient {
             url_encode(&h_json)
         )
     }
+}
+
+/// Detects transient local DNS resolver failures (e.g. Android `DnsManager` NetId flaps
+/// returning `EAI_NODATA` / "No address associated with hostname").
+fn is_transient_dns_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("dns lookup")
+        || low.contains("dns timeout")
+        || low.contains("dns error")
+        || low.contains("no address associated with hostname")
+        || low.contains("temporary failure in name resolution")
+        || low.contains("failed to lookup address")
 }
 
 /// Detects requests carrying credentials, auth tokens, cookies, or POST bodies so they are
